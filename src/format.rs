@@ -1,0 +1,74 @@
+use std::time::{Duration, SystemTime};
+
+pub fn format_bits_from_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["b", "kb", "Mb", "Gb", "Tb"];
+    let mut value = bytes as f64 * 8.0;
+    let mut unit = 0;
+
+    while value >= 1000.0 && unit + 1 < UNITS.len() {
+        value /= 1000.0;
+        unit += 1;
+    }
+
+    if unit == 0 {
+        format!("{} {}", value as u64, UNITS[unit])
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+pub fn format_rate(bytes_per_second: f64) -> String {
+    if bytes_per_second == 0.0 {
+        return "0".to_string();
+    }
+
+    format!("{}/s", format_bits_from_bytes(bytes_per_second as u64))
+}
+
+pub fn format_age(time: SystemTime) -> String {
+    let age = SystemTime::now()
+        .duration_since(time)
+        .unwrap_or_else(|_| Duration::from_secs(0));
+
+    format_duration_age(age)
+}
+
+fn format_duration_age(age: Duration) -> String {
+    let seconds = age.as_secs();
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 60 * 60 {
+        format!("{}m", seconds / 60)
+    } else if seconds < 60 * 60 * 24 {
+        format!("{}h", seconds / (60 * 60))
+    } else {
+        format!("{}d", seconds / (60 * 60 * 24))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_decimal_bits() {
+        assert_eq!(format_bits_from_bytes(125), "1.0 kb");
+        assert_eq!(format_bits_from_bytes(125_000), "1.0 Mb");
+    }
+
+    #[test]
+    fn formats_zero_rate_without_unit() {
+        assert_eq!(format_rate(0.0), "0");
+    }
+
+    #[test]
+    fn formats_age_units_from_seconds_to_days() {
+        assert_eq!(format_duration_age(Duration::from_secs(59)), "59s");
+        assert_eq!(format_duration_age(Duration::from_secs(60)), "1m");
+        assert_eq!(format_duration_age(Duration::from_secs(3_599)), "59m");
+        assert_eq!(format_duration_age(Duration::from_secs(3_600)), "1h");
+        assert_eq!(format_duration_age(Duration::from_secs(86_399)), "23h");
+        assert_eq!(format_duration_age(Duration::from_secs(86_400)), "1d");
+        assert_eq!(format_duration_age(Duration::from_secs(172_800)), "2d");
+    }
+}

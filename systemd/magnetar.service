@@ -1,0 +1,45 @@
+[Unit]
+Description=Magnetar network usage daemon
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=magnetar
+Group=magnetar
+ExecStart=/usr/local/bin/magnetar --db /var/lib/magnetar/magnetar.db
+Restart=on-failure
+RestartSec=2s
+RuntimeDirectory=magnetar
+RuntimeDirectoryMode=0770
+StateDirectory=magnetar
+StateDirectoryMode=0770
+UMask=0007
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_PACKET AF_NETLINK
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+DevicePolicy=closed
+IPAddressDeny=any
+ProtectProc=invisible
+ProcSubset=pid
+RemoveIPC=true
+
+[Install]
+WantedBy=multi-user.target

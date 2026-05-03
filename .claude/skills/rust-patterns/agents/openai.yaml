@@ -1,0 +1,4 @@
+interface:
+  display_name: "Rust Patterns"
+  short_description: "Rust style, stdlib-first, and performance guidance"
+  default_prompt: "Use $rust-patterns to implement, review, or optimize Rust code with Rust Style Guide formatting, stdlib-first dependency choices, and measured performance tradeoffs."
