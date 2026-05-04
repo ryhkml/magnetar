@@ -1,6 +1,6 @@
 # Rust Performance Notes
 
-Source: <https://gist.githubusercontent.com/jFransham/369a86eff00e5f280ed25121454acec1/raw/1ba7c375757e27b852336f1f59d9b6ac9095592e/Rust%2520Optimization.md>. Use this as a compact checklist for optimization work. Keep the main skill DRY by putting performance details here instead of repeating them in `SKILL.md`.
+Compact checklist for optimization, allocation, hot-path, and binary-footprint work. Keep the main skill DRY by putting performance details here instead of repeating them in `SKILL.md`. Read this whenever the task touches performance, allocation, throughput, latency, binary size, or hot paths.
 
 ## Optimization Workflow
 
@@ -30,14 +30,35 @@ Source: <https://gist.githubusercontent.com/jFransham/369a86eff00e5f280ed2512145
 
 ## Loops and Hot Paths
 
-- Reduce passes over data. Remember that each `collect` iterates over the input and often allocates.
-- Prefer slices and iterators that let Rust keep safe code efficient.
-- For repeated indexing into a slice, consider one upfront length assertion so LLVM can remove repeated bounds checks. Use unsafe indexing only when the invariant is proven, localized, documented, and benchmarked.
-- Consider fixed-size chunk processing, such as `&[[T; N]]` or slice chunk APIs, when the input naturally groups into fixed widths.
-- Manual loop unrolling is a last resort. Use it only when a benchmark shows it reduces expensive repeated work.
-- Watch integer division by non-constant values. It can be much slower than addition or multiplication; use algebraic restructuring when it preserves correctness.
+- Reduce passes over data. Each `collect` iterates and often allocates; favor a single iterator chain over intermediate `Vec`s.
+- Prefer slices and iterators so Rust keeps safe code efficient. `Vec::extend_from_slice` uses `memcpy` for `Copy` types; prefer it over per-element `extend`.
+- For repeated indexing into a slice, hoist one upfront length assertion (e.g., `assert!(i + N <= s.len())`) so LLVM can remove the inner bounds checks. This is the safe-code first move. Reach for `unsafe` indexing only when (a) bounds-check removal failed in profile, (b) the invariant is proven and locally documented, and (c) a benchmark confirms the win. Recall that a release profile with `overflow-checks = true` and `panic = "abort"` (as in this repo) makes `unsafe` regressions harder to recover from.
+- Consider fixed-size chunk processing (`&[[T; N]]`, `chunks_exact`, `chunks_exact_mut`) when the input naturally groups into fixed widths; the exact variants enable better codegen than `chunks`.
+- Mark cold/error/slow paths with `#[cold]` so the compiler keeps them out of the hot icache footprint; pair with `#[inline(never)]` on dedicated error builders.
+- For atomics in counters or flags, default to `Ordering::Relaxed`; only escalate to `Acquire`/`Release` or `SeqCst` when there is a documented happens-before requirement. `SeqCst` is the most expensive ordering on most architectures.
+- Manual loop unrolling is a last resort; use only when a benchmark shows it reduces repeated work.
+- Watch integer division by non-constant values; it is often much slower than add or multiply. Restructure algebraically when correctness is preserved.
 - Use floating-point math for division, logarithms, or trigonometry only when the precision and range tradeoff is correct for the domain.
 - Structure independent computations so the compiler and CPU can exploit instruction-level parallelism and autovectorization.
+
+## Allocation Patterns
+
+- Preallocate when the size is known or estimable: `Vec::with_capacity`, `String::with_capacity`, `HashMap::with_capacity_and_hasher`. A growth from zero to N causes `log2(N)` reallocations and copies.
+- Reuse buffers across iterations. `Vec::clear` and `String::clear` retain capacity; pass a `&mut Vec<T>` scratch buffer through the loop instead of allocating per iteration. The same pattern applies to `String` join buffers and serialization scratch space.
+- Design parameters for the cheapest call site: take `&str` over `String` and `&[T]` over `Vec<T>` unless the function genuinely takes ownership. When the function may need to allocate sometimes, return `Cow<'_, str>` or take `impl Into<String>` so the caller is not forced to allocate up front.
+- `format!` always allocates. In a hot path, `write!` into an existing `String`/`Vec<u8>` or use `push_str` / `push`. Reserve `format!` for the cold construction path.
+- Audit `.clone()`, `.to_string()`, and `.to_owned()` along hot paths. Many are added to silence the borrow checker; they often disappear when lifetimes are restructured or a borrow is lifted to the caller.
+- For enums where one variant is much larger than the others, the whole enum is sized for the biggest variant. Box the heavy variant (`MyEnum::Big(Box<Heavy>)`) when small variants dominate by frequency. Verify with `std::mem::size_of` and Clippy's `large_enum_variant` lint.
+- The default `HashMap` uses SipHash for DoS resistance, which is not free. For trusted inputs and small integer-like keys, `BTreeMap` may win on small N. Switching to a non-stdlib hasher is a dependency decision: route it through the dependency gate in `SKILL.md` and require a benchmark.
+
+## Binary Size and Footprint
+
+- Release-profile knobs that materially shrink binary size, in roughly decreasing impact: `lto = "fat"`, `codegen-units = 1`, `opt-level = "z"` (aggressive size) or `"s"` (size with less perf loss), `strip = "symbols"`, `panic = "abort"`. Combine with measurement; some combinations regress runtime.
+- Monomorphization is the largest hidden source of bloat. A generic `fn process<T: Trait>(...)` is compiled per concrete `T`. When the body is large but does not depend on `T` for hot work, split it: a thin generic shim that converts to a non-generic inner function (`fn process_inner(args: &dyn Trait)` or a non-generic helper taking concrete types). One body is emitted; the API stays ergonomic.
+- Prefer `&dyn Trait` or `&mut dyn Trait` at module/API boundaries when the call is not in a tight loop. Reserve generics for hot inner functions where the indirection cost would dominate.
+- Audit dependency `features` in `Cargo.toml`. Default features often pull in heavy transitive code (TLS backends, regex Unicode tables, async runtimes). Disable defaults with `default-features = false` and re-enable only what is used. The repo already pins `rusqlite` with the `bundled` feature for this reason; apply the same scrutiny to new crates.
+- Avoid `#[derive]` you do not use (`Debug`, `Clone`, `serde::Serialize`). Each derive expands to code per type. Add them when first used, not preemptively.
+- Watch large `const` arrays and embedded assets: they land in the binary verbatim. Gate optional resources behind features or load at runtime when they are not on the hot path.
 
 ## Inlining, LTO, and Release Settings
 

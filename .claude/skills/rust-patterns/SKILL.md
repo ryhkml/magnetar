@@ -1,6 +1,6 @@
 ---
 name: rust-patterns
-description: Rust implementation, refactoring, review, and performance guidance grounded in The Rust Style Guide.pdf and the referenced Rust optimization guide. Use when Codex writes, edits, reviews, optimizes, benchmarks, or explains Rust code, Rust modules, macros, traits, impls, generics, match expressions, dependency choices, allocation patterns, hot loops, or performance tradeoffs. Prioritize rustfmt-aligned style, stdlib-first design, measured optimization, and cautious dependency selection.
+description: Rust implementation, refactoring, review, and performance guidance. Formatting defers to rustfmt (per The Rust Style Guide.pdf); efficiency, allocation, hot-path, binary-size, and footprint guidance lives in references/rust-performance.md. Use when Codex writes, edits, reviews, optimizes, benchmarks, or explains Rust code, modules, macros, traits, impls, generics, match expressions, dependency choices, allocation patterns, hot loops, binary size, monomorphization, or performance tradeoffs. Prioritize stdlib-first design, measured optimization, minimal footprint, and cautious dependency selection.
 model: opus
 ---
 
@@ -17,25 +17,12 @@ model: opus
 7. When a dependency is justified, choose a popular and maintainable crate with active releases, clear ownership, documentation, license compatibility, and broad ecosystem use. Explain the reason in the final answer or code review.
 8. Verify with the narrowest relevant checks, usually `cargo fmt --check`, `cargo clippy`, `cargo test`, and a benchmark/profile run when performance behavior changed.
 
-## Style Defaults
+## Code Guidance
 
-- Prefer block indentation over visual indentation.
-- Use trailing commas in comma-separated lists when the list spans multiple lines.
-- Keep blank lines conservative: separate items and statements with zero or one blank line.
-- Remove trailing whitespace, including comments and blank lines.
-- Sort imports and module declarations according to the style guide's version-sort rules when editing those lists.
-
-## Rust Code Guidance
-
+- Trust `rustfmt` for layout. Detailed formatting and naming rules live in [references/rust-style-guide.md](references/rust-style-guide.md); read on demand when a disputed formatting or naming detail appears.
 - Preserve grep-friendly function declarations: keep `fn name` visible in the signature.
-- Prefer expression-oriented Rust, for example assigning from `if` expressions instead of declaring then mutating where practical.
-- Use `UpperCamelCase` for types and enum variants; use `snake_case` for fields, functions, methods, locals, and macros; use `SCREAMING_SNAKE_CASE` for constants and immutable statics.
-- Prefer line comments (`//`, `///`) over block comments. Make comments complete sentences when they stand alone.
-- Put doc comments before attributes and prefer outer doc comments except for crate-level or module-level docs.
-- Format attributes one per line. Use one combined `derive` attribute unless preserving separate derives is semantically required while editing.
-- Prefer named-field structs over tuple structs when the tuple struct grows beyond a few fields or becomes unclear.
-- Use `where` clauses for complex generic bounds instead of forcing long generic clauses inline.
-- In `match`, avoid leading `|` patterns, use block bodies for multi-statement arms or commented arms, and use trailing commas only for non-block arms.
+- Prefer expression-oriented Rust (assign from `if`/`match` instead of declaring then mutating).
+- Use `where` clauses for complex generic bounds. Reach for `impl Trait` or `&dyn Trait` at API boundaries when generics would force monomorphization without a measured win — see the binary-size section in `rust-performance.md`.
 
 ## Dependency Gate
 
