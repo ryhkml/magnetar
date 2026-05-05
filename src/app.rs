@@ -879,19 +879,23 @@ fn group_summary(group: &GroupKey, children: &[TrafficRow]) -> TrafficRow {
 pub(crate) fn canonical_domain_group(domain: &str) -> String {
     let domain = domain.trim_end_matches('.').to_ascii_lowercase();
 
-    if domain == "youtube.com"
-        || domain.ends_with(".youtube.com")
-        || domain == "youtu.be"
-        || domain.ends_with(".youtu.be")
-        || domain == "ytimg.com"
-        || domain.ends_with(".ytimg.com")
-        || domain == "googlevideo.com"
-        || domain.ends_with(".googlevideo.com")
-    {
-        return "youtube.com".to_string();
+    if domain.parse::<IpAddr>().is_ok() || is_numeric_hostname(&domain) {
+        return domain;
     }
 
     registrable_domain_fallback(&domain)
+}
+
+fn is_numeric_hostname(domain: &str) -> bool {
+    let mut has_label = false;
+    for label in domain.split('.') {
+        if label.is_empty() || !label.bytes().all(|byte| byte.is_ascii_digit()) {
+            return false;
+        }
+        has_label = true;
+    }
+
+    has_label
 }
 
 fn registrable_domain_fallback(domain: &str) -> String {
@@ -1241,7 +1245,7 @@ mod tests {
     }
 
     #[test]
-    fn groups_youtube_domains_with_endpoint_details() {
+    fn groups_domains_by_registrable_domain_without_product_aliases() {
         let mut app = App::new(false);
         app.restore(vec![
             TrafficSnapshot {
@@ -1271,11 +1275,15 @@ mod tests {
         ]);
 
         let rows = app.rows(Instant::now());
-        assert_eq!(rows[0].display_name, "youtube.com");
-        assert!(rows[0].is_group);
-        assert_eq!(rows[0].download_total, 400);
-        assert_eq!(rows[1].depth, 1);
-        assert_eq!(rows[2].depth, 1);
+        let group_names = rows
+            .iter()
+            .filter(|row| row.is_group)
+            .map(|row| row.display_name.as_str())
+            .collect::<std::collections::HashSet<_>>();
+
+        assert!(group_names.contains("ytimg.com"));
+        assert!(group_names.contains("googlevideo.com"));
+        assert!(!group_names.contains("youtube.com"));
     }
 
     #[test]
@@ -1519,6 +1527,12 @@ mod tests {
             canonical_domain_group("service.example.co.id"),
             "example.co.id"
         );
+    }
+
+    #[test]
+    fn keeps_numeric_hostname_domains_as_full_group_names() {
+        assert_eq!(canonical_domain_group("192.168.19.117"), "192.168.19.117");
+        assert_eq!(canonical_domain_group("192.168.19"), "192.168.19");
     }
 
     fn packet(
