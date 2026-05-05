@@ -263,22 +263,22 @@ cargo test
 
 Source layout (see `CLAUDE.md` for the full module map):
 
-| Path                        | Responsibility                                 |
-| --------------------------- | ---------------------------------------------- |
-| `src/main.rs`               | Binary entrypoint                              |
-| `src/lib.rs`                | Shared module exports                          |
-| `src/cli.rs`                | CLI argument parsing                           |
-| `src/capture.rs`            | Linux packet capture and interface tracking    |
-| `src/packet.rs`             | Ethernet, IPv4/IPv6, TCP, and UDP parsers      |
-| `src/dns.rs`                | Shared DNS query/response parsing helpers      |
-| `src/attribution.rs`        | HTTP Host, TLS SNI, DNS, and IP fallback logic |
-| `src/app.rs`                | Counters, grouping, sorting, and live state    |
-| `src/storage.rs`            | SQLite buckets, monthly reports, retention     |
-| `src/ipc.rs`                | Unix-socket snapshot protocol                  |
-| `src/ui.rs`                 | Ratatui table, selection, and previews         |
-| `src/format.rs`             | Display formatting helpers                     |
-| `scripts/install.sh`        | Build, install, daemon setup, reset            |
-| `scripts/uninstall.sh`      | Remove binary, daemon, data, user, and group   |
+| Path                       | Responsibility                                 |
+| -------------------------- | ---------------------------------------------- |
+| `src/main.rs`              | Binary entrypoint                              |
+| `src/lib.rs`               | Shared module exports                          |
+| `src/cli.rs`               | CLI argument parsing                           |
+| `src/capture.rs`           | Linux packet capture and interface tracking    |
+| `src/packet.rs`            | Ethernet, IPv4/IPv6, TCP, and UDP parsers      |
+| `src/dns.rs`               | Shared DNS query/response parsing helpers      |
+| `src/attribution.rs`       | HTTP Host, TLS SNI, DNS, and IP fallback logic |
+| `src/app.rs`               | Counters, grouping, sorting, and live state    |
+| `src/storage.rs`           | SQLite buckets, monthly reports, retention     |
+| `src/ipc.rs`               | Unix-socket snapshot protocol                  |
+| `src/ui.rs`                | Ratatui table, selection, and previews         |
+| `src/format.rs`            | Display formatting helpers                     |
+| `scripts/install.sh`       | Build, install, daemon setup, reset            |
+| `scripts/uninstall.sh`     | Remove binary, daemon, data, user, and group   |
 | `systemd/magnetar.service` | Daemon unit template                           |
 
 Tests live beside their implementation in `#[cfg(test)]` modules. Parser changes should use explicit byte fixtures; storage changes should prefer in-memory SQLite.
