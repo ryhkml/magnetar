@@ -17,6 +17,7 @@ use std::io;
 use std::time::{Duration, Instant};
 
 const KEY_REPEAT_GUARD: Duration = Duration::from_millis(100);
+const MAX_DOMAIN_DISPLAY_CHARS: usize = 41;
 
 #[derive(Default)]
 struct KeyDebounce {
@@ -433,12 +434,13 @@ impl Ui {
 
 fn table_row(row: &TrafficRow, is_last_child: bool, is_selected: bool) -> Row<'static> {
     let is_group = row.is_group;
+    let display_name = truncate_domain_display_name(&row.display_name);
     let name = if row.depth == 0 {
-        row.display_name.clone()
+        display_name
     } else if is_last_child {
-        format!("└─ {}", row.display_name)
+        format!("└─ {display_name}")
     } else {
-        format!("├─ {}", row.display_name)
+        format!("├─ {display_name}")
     };
     let source = if row.is_group {
         "Group".to_string()
@@ -486,6 +488,22 @@ fn table_row(row: &TrafficRow, is_last_child: bool, is_selected: bool) -> Row<'s
     } else {
         table_row
     }
+}
+
+fn truncate_domain_display_name(name: &str) -> String {
+    truncate_chars(name, MAX_DOMAIN_DISPLAY_CHARS)
+}
+
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    let char_count = value.chars().count();
+    if char_count <= max_chars {
+        return value.to_string();
+    }
+
+    let keep_chars = max_chars.saturating_sub(3);
+    let mut truncated = value.chars().take(keep_chars).collect::<String>();
+    truncated.push_str("...");
+    truncated
 }
 
 fn flow_label(row: &TrafficRow) -> &'static str {
@@ -590,5 +608,21 @@ mod tests {
         assert!(!debounce.should_block(KeyCode::Char('n'), t0));
         assert!(!debounce.should_block(KeyCode::Up, t0 + Duration::from_millis(20)));
         assert!(debounce.should_block(KeyCode::Char('n'), t0 + Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn truncates_long_domain_display_names_with_ellipsis() {
+        assert_eq!(
+            truncate_domain_display_name("k8s-ingressn-nginxing-1501ca8f91-1c71765a.example.com"),
+            "k8s-ingressn-nginxing-1501ca8f91-1c717..."
+        );
+    }
+
+    #[test]
+    fn keeps_short_domain_display_names_unchanged() {
+        assert_eq!(
+            truncate_domain_display_name("api.anthropic.com"),
+            "api.anthropic.com"
+        );
     }
 }
