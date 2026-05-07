@@ -1,8 +1,8 @@
 use std::time::{Duration, SystemTime};
 
-pub fn format_bits_from_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["b", "kb", "Mb", "Gb", "Tb"];
-    let mut value = bytes as f64 * 8.0;
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
     let mut unit = 0;
 
     while value >= 1000.0 && unit + 1 < UNITS.len() {
@@ -22,7 +22,7 @@ pub fn format_rate(bytes_per_second: f64) -> String {
         return "0".to_string();
     }
 
-    format!("{}/s", format_bits_from_bytes(bytes_per_second as u64))
+    format!("{}/s", format_bytes(bytes_per_second as u64))
 }
 
 pub fn format_age(time: SystemTime) -> String {
@@ -51,9 +51,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn formats_decimal_bits() {
-        assert_eq!(format_bits_from_bytes(125), "1.0 kb");
-        assert_eq!(format_bits_from_bytes(125_000), "1.0 Mb");
+    fn formats_decimal_bytes() {
+        assert_eq!(format_bytes(999), "999 B");
+        assert_eq!(format_bytes(1_000), "1.0 KB");
+        assert_eq!(format_bytes(1_000_000), "1.0 MB");
+        assert_eq!(format_bytes(1_000_000_000), "1.0 GB");
+    }
+
+    #[test]
+    fn formats_rate_as_decimal_bytes_per_second() {
+        assert_eq!(format_rate(1_000_000.0), "1.0 MB/s");
     }
 
     #[test]

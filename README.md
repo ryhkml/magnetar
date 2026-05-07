@@ -32,10 +32,12 @@ It is intended for developers, sysadmins, and power users who want a lightweight
 - Per-row live metadata preview without persisting raw payloads.
 - Domain grouping with parent rows and indented endpoint detail rows.
 - Domain attribution from HTTP `Host`, TLS ClientHello SNI, recent DNS A/AAAA response cache, DNS traffic itself, and raw IP fallback.
+- Advisory watchlist labels for watched, trusted, and ignored traffic, with domain, suffix, IP, and CIDR rules available from the CLI and TUI.
+- Watchlist and flow filters for focusing on labeled, unlabeled, inbound, outbound, or bidirectional traffic.
 - Rolling 5-second rate calculation stored per endpoint instead of per packet.
 - SQLite persistence with 1-minute buckets and 13-month default retention.
 - Current-month totals are restored from SQLite on startup.
-- Monthly Markdown reports are generated automatically for completed months.
+- Monthly Markdown reports are generated automatically for completed months, including watchlist summaries.
 - Single Rust binary, no runtime services beyond `systemd` for daemon mode.
 
 ## Requirements
@@ -187,6 +189,12 @@ Fully uninstall Magnetar from the default install locations:
 | `U`     | Sort by total uploaded             |
 | `n`     | Sort by domain/name                |
 | `v`     | Toggle hidden DNS/IP rows          |
+| `f`     | Cycle watchlist filter             |
+| `g`     | Cycle flow filter                  |
+| `w`     | Mark selected row as watched       |
+| `t`     | Mark selected row as trusted       |
+| `x`     | Mark selected row as ignored       |
+| `r`     | Remove selected row watchlist rule |
 | `h`     | Show or hide help                  |
 | `i`     | Show or hide source info           |
 
@@ -218,7 +226,7 @@ Monthly reports are written next to the database:
 reports/YYYY-MM.md
 ```
 
-The TUI refreshes once per second. `Down/s` and `Up/s` are computed from the last 5 seconds of live traffic. `Downloaded` and `Uploaded` are current-month totals restored from SQLite plus live traffic from the current session. Values use decimal network units (`kb`, `Mb`, `Gb`).
+The TUI refreshes once per second. `Down/s` and `Up/s` are computed from the last 5 seconds of live traffic. `Downloaded` and `Uploaded` are current-month totals restored from SQLite plus live traffic from the current session. Values use decimal byte units (`KB`, `MB`, `GB`), so `MB/s` is megabytes per second.
 
 The `Flow` column marks observed direction for the row:
 
@@ -260,28 +268,6 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
-
-Source layout (see `CLAUDE.md` for the full module map):
-
-| Path                       | Responsibility                                 |
-| -------------------------- | ---------------------------------------------- |
-| `src/main.rs`              | Binary entrypoint                              |
-| `src/lib.rs`               | Shared module exports                          |
-| `src/cli.rs`               | CLI argument parsing                           |
-| `src/capture.rs`           | Linux packet capture and interface tracking    |
-| `src/packet.rs`            | Ethernet, IPv4/IPv6, TCP, and UDP parsers      |
-| `src/dns.rs`               | Shared DNS query/response parsing helpers      |
-| `src/attribution.rs`       | HTTP Host, TLS SNI, DNS, and IP fallback logic |
-| `src/app.rs`               | Counters, grouping, sorting, and live state    |
-| `src/storage.rs`           | SQLite buckets, monthly reports, retention     |
-| `src/ipc.rs`               | Unix-socket snapshot protocol                  |
-| `src/ui.rs`                | Ratatui table, selection, and previews         |
-| `src/format.rs`            | Display formatting helpers                     |
-| `scripts/install.sh`       | Build, install, daemon setup, reset            |
-| `scripts/uninstall.sh`     | Remove binary, daemon, data, user, and group   |
-| `systemd/magnetar.service` | Daemon unit template                           |
-
-Tests live beside their implementation in `#[cfg(test)]` modules. Parser changes should use explicit byte fixtures; storage changes should prefer in-memory SQLite.
 
 ## Limitations
 

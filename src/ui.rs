@@ -1,7 +1,8 @@
-use crate::app::{App, PayloadMetadataEvent, SortMode, TrafficRow};
+use crate::app::{App, FlowFilter, PayloadMetadataEvent, SortMode, TrafficRow, WatchlistFilter};
 use crate::attribution::AttributionSource;
 use crate::capture::CaptureStatus;
-use crate::format::{format_age, format_bits_from_bytes, format_rate};
+use crate::format::{format_age, format_bytes, format_rate};
+use crate::watchlist::{Label, MatchedLabel, WatchlistRuleSnapshot};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -11,12 +12,13 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table};
 use std::io;
 use std::time::{Duration, Instant};
 
 const KEY_REPEAT_GUARD: Duration = Duration::from_millis(100);
+const STATUS_MESSAGE_TTL: Duration = Duration::from_secs(3);
 const MAX_DOMAIN_DISPLAY_CHARS: usize = 41;
 
 #[derive(Default)]
@@ -50,6 +52,8 @@ pub struct Ui {
     show_help: bool,
     show_info: bool,
     show_metadata: bool,
+    status_message: Option<String>,
+    status_message_at: Option<Instant>,
     debounce: KeyDebounce,
 }
 
@@ -57,6 +61,9 @@ pub struct TrafficView {
     pub rows: Vec<TrafficRow>,
     pub capture_status: CaptureStatus,
     pub metadata_events: Vec<PayloadMetadataEvent>,
+    pub watchlist_rules: Vec<WatchlistRuleSnapshot>,
+    pub watchlist_filter: WatchlistFilter,
+    pub flow_filter: FlowFilter,
 }
 
 impl Ui {
@@ -74,6 +81,8 @@ impl Ui {
             show_help: false,
             show_info: false,
             show_metadata: false,
+            status_message: None,
+            status_message_at: None,
             debounce: KeyDebounce::default(),
         })
     }
@@ -83,25 +92,30 @@ impl Ui {
             rows: app.rows(Instant::now()),
             capture_status: capture_status.clone(),
             metadata_events: app.metadata_events(),
+            watchlist_rules: app.watchlist_rule_snapshots(),
+            watchlist_filter: app.watchlist_filter(),
+            flow_filter: app.flow_filter(),
         };
         self.draw_view(&view)
     }
 
     pub fn draw_view(&mut self, view: &TrafficView) -> io::Result<()> {
+        self.clear_expired_status_message(Instant::now());
         let rows = &view.rows;
         let interface_status = interface_status(&view.capture_status);
         let total_rows = rows.len();
         let (total_downloaded, total_uploaded) = visible_totals(rows);
         let totals_text = format!(
             "Downloaded {} | Uploaded {}",
-            format_bits_from_bytes(total_downloaded),
-            format_bits_from_bytes(total_uploaded),
+            format_bytes(total_downloaded),
+            format_bytes(total_uploaded),
         );
         let mut scroll_offset = self.scroll_offset;
         let mut selected_index = self.selected_index;
         let show_help = self.show_help;
         let show_info = self.show_info;
         let show_metadata = self.show_metadata;
+        let status_message = self.status_message.clone();
 
         self.terminal.draw(|frame| {
             let [body, footer] =
@@ -161,18 +175,27 @@ impl Ui {
                     Style::new().fg(Color::Green),
                 ),
                 Span::raw(format!(
-                    " | h Help | i Info | Enter Preview | {}/{}",
+                    " | h Help | i Info | f Filter:{} | g Flow:{} | Enter Preview | {}/{}",
+                    view.watchlist_filter.display_label(),
+                    view.flow_filter.display_label(),
                     total_rows.min(selected_index + 1),
                     total_rows,
                 )),
             ]);
+            let status_line = Line::from(Span::styled(
+                status_message.unwrap_or_default(),
+                Style::new().fg(Color::Yellow),
+            ));
 
             frame.render_widget(table, body);
-            frame.render_widget(Paragraph::new(controls_line), controls);
+            frame.render_widget(
+                Paragraph::new(Text::from(vec![controls_line, status_line])),
+                controls,
+            );
             frame.render_widget(Paragraph::new(totals_text.as_str()), totals);
 
             if show_help {
-                let area = centered_rect(54, 15, frame.area());
+                let area = centered_rect(58, 19, frame.area());
                 let help = Paragraph::new(help_text())
                     .block(Block::new().title(" Help ").borders(Borders::ALL));
                 frame.render_widget(Clear, area);
@@ -243,24 +266,36 @@ impl Ui {
             };
         }
 
-        let action = match key.code {
-            KeyCode::Char('q') => UiAction::Quit,
-            KeyCode::Char('d') => UiAction::Sort(SortMode::DownloadRate),
-            KeyCode::Char('u') => UiAction::Sort(SortMode::UploadRate),
-            KeyCode::Char('D') => UiAction::Sort(SortMode::Downloaded),
-            KeyCode::Char('U') => UiAction::Sort(SortMode::Uploaded),
-            KeyCode::Char('n') => UiAction::Sort(SortMode::Name),
-            KeyCode::Char('h') => UiAction::ToggleHelp,
-            KeyCode::Char('i') => UiAction::ToggleInfo,
-            KeyCode::Char('v') => UiAction::ToggleHidden,
-            KeyCode::Enter => UiAction::ToggleMetadata,
-            KeyCode::Up => UiAction::MoveUp,
-            KeyCode::Down => UiAction::MoveDown,
-            _ => return Ok(None),
+        let Some(action) = ui_action_for_key(key.code) else {
+            return Ok(None);
         };
 
         Ok(Some(action))
     }
+}
+
+fn ui_action_for_key(code: KeyCode) -> Option<UiAction> {
+    Some(match code {
+        KeyCode::Char('q') => UiAction::Quit,
+        KeyCode::Char('d') => UiAction::Sort(SortMode::DownloadRate),
+        KeyCode::Char('u') => UiAction::Sort(SortMode::UploadRate),
+        KeyCode::Char('D') => UiAction::Sort(SortMode::Downloaded),
+        KeyCode::Char('U') => UiAction::Sort(SortMode::Uploaded),
+        KeyCode::Char('n') => UiAction::Sort(SortMode::Name),
+        KeyCode::Char('h') => UiAction::ToggleHelp,
+        KeyCode::Char('i') => UiAction::ToggleInfo,
+        KeyCode::Char('f') => UiAction::ToggleWatchlistFilter,
+        KeyCode::Char('g') => UiAction::ToggleFlowFilter,
+        KeyCode::Char('v') => UiAction::ToggleHidden,
+        KeyCode::Char('w') => UiAction::SetWatchlistLabel(Label::Watched),
+        KeyCode::Char('t') => UiAction::SetWatchlistLabel(Label::Trusted),
+        KeyCode::Char('x') => UiAction::SetWatchlistLabel(Label::Ignored),
+        KeyCode::Char('r') => UiAction::RemoveWatchlistRule,
+        KeyCode::Enter => UiAction::ToggleMetadata,
+        KeyCode::Up => UiAction::MoveUp,
+        KeyCode::Down => UiAction::MoveDown,
+        _ => return None,
+    })
 }
 
 fn interface_status(status: &CaptureStatus) -> String {
@@ -294,6 +329,12 @@ D       Sort by total downloaded
 U       Sort by total uploaded
 n       Sort by domain/name
 v       Toggle hidden DNS/IP rows
+f       Cycle watchlist filter
+g       Cycle flow filter
+w       Mark selected row as watched
+t       Mark selected row as trusted
+x       Mark selected row as ignored
+r       Remove selected row watchlist rule
 
 h/Esc   Close help"
 }
@@ -317,18 +358,24 @@ fn metadata_text(view: &TrafficView, selected_index: usize) -> String {
     };
 
     let mut text = format!(
-        "Name: {}\nSource: {}\nFlow: {}\nDownloaded: {}\nUploaded: {}\nLast Seen: {}\n\nRecent Metadata:\n",
+        "Name: {}\nSource: {}\n",
         row.display_name,
         if row.is_group {
             "Group"
         } else {
             source_label(row.endpoint.source)
-        },
-        flow_label(row),
-        format_bits_from_bytes(row.download_total),
-        format_bits_from_bytes(row.upload_total),
-        format_age(row.last_seen),
+        }
     );
+    if let Some(matched) = row.watchlist_label {
+        text.push_str(&format!("Watchlist: {}\n", watchlist_detail(view, matched)));
+    }
+    text.push_str(&format!(
+        "Flow: {}\nDownloaded: {}\nUploaded: {}\nLast Seen: {}\n\nRecent Metadata:\n",
+        flow_label(row),
+        format_bytes(row.download_total),
+        format_bytes(row.upload_total),
+        format_age(row.last_seen),
+    ));
 
     let mut matched = view
         .metadata_events
@@ -353,6 +400,38 @@ fn metadata_text(view: &TrafficView, selected_index: usize) -> String {
 
     text.push_str("\nEsc/Enter Close preview");
     text
+}
+
+fn watchlist_detail(view: &TrafficView, matched: MatchedLabel) -> String {
+    let Some(rule) = view
+        .watchlist_rules
+        .iter()
+        .find(|rule| rule.id == matched.rule_id)
+    else {
+        return format!(
+            "{} (rule #{})",
+            matched.label.as_str(),
+            matched.rule_id.get()
+        );
+    };
+
+    let mut detail = format!(
+        "{} (rule #{}, {}:{})",
+        matched.label.as_str(),
+        matched.rule_id.get(),
+        rule.target_kind,
+        rule.target_value
+    );
+    for part in [
+        rule.protocol.as_deref(),
+        rule.direction.map(|direction| direction.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        detail.insert_str(detail.len() - 1, &format!(", {part}"));
+    }
+    detail
 }
 
 fn metadata_event_matches_row(event: &PayloadMetadataEvent, row: &TrafficRow) -> bool {
@@ -400,6 +479,25 @@ impl Ui {
             self.show_info = false;
         }
     }
+
+    pub fn selected_index(&self) -> usize {
+        self.selected_index
+    }
+
+    pub fn set_status_message(&mut self, message: impl Into<String>) {
+        self.status_message = Some(message.into());
+        self.status_message_at = Some(Instant::now());
+    }
+
+    fn clear_expired_status_message(&mut self, now: Instant) {
+        if self
+            .status_message_at
+            .is_some_and(|shown_at| now.duration_since(shown_at) >= STATUS_MESSAGE_TTL)
+        {
+            self.status_message = None;
+            self.status_message_at = None;
+        }
+    }
 }
 
 impl Drop for Ui {
@@ -418,6 +516,10 @@ pub enum UiAction {
     ToggleInfo,
     ToggleMetadata,
     ToggleHidden,
+    ToggleWatchlistFilter,
+    ToggleFlowFilter,
+    SetWatchlistLabel(Label),
+    RemoveWatchlistRule,
     MoveUp,
     MoveDown,
 }
@@ -434,14 +536,19 @@ impl Ui {
 
 fn table_row(row: &TrafficRow, is_last_child: bool, is_selected: bool) -> Row<'static> {
     let is_group = row.is_group;
-    let display_name = truncate_domain_display_name(&row.display_name);
-    let name = if row.depth == 0 {
-        display_name
+    let marker_width = if row.watchlist_label.is_some() { 2 } else { 0 };
+    let tree_prefix = if row.depth == 0 {
+        ""
     } else if is_last_child {
-        format!("└─ {display_name}")
+        "└─ "
     } else {
-        format!("├─ {display_name}")
+        "├─ "
     };
+    let display_budget = MAX_DOMAIN_DISPLAY_CHARS
+        .saturating_sub(marker_width + tree_prefix.chars().count())
+        .max(3);
+    let display_name = truncate_chars(&row.display_name, display_budget);
+    let name = format!("{tree_prefix}{display_name}");
     let source = if row.is_group {
         "Group".to_string()
     } else {
@@ -461,7 +568,13 @@ fn table_row(row: &TrafficRow, is_last_child: bool, is_selected: bool) -> Row<'s
     let flow_cell = Cell::from(flow_label(row));
 
     let group_style = Style::new().add_modifier(Modifier::BOLD);
-    let name_cell = if is_group {
+    let name_cell = if let Some(matched) = row.watchlist_label {
+        let (marker, style) = watchlist_marker(matched.label);
+        Cell::from(Line::from(vec![
+            Span::styled(format!("{marker} "), style),
+            Span::styled(name, if is_group { group_style } else { Style::new() }),
+        ]))
+    } else if is_group {
         Cell::from(name).style(group_style)
     } else {
         Cell::from(name)
@@ -476,8 +589,8 @@ fn table_row(row: &TrafficRow, is_last_child: bool, is_selected: bool) -> Row<'s
         name_cell,
         down_rate,
         up_rate,
-        Cell::from(format_bits_from_bytes(row.download_total)),
-        Cell::from(format_bits_from_bytes(row.upload_total)),
+        Cell::from(format_bytes(row.download_total)),
+        Cell::from(format_bytes(row.upload_total)),
         flow_cell,
         Cell::from(format_age(row.last_seen)),
         source_cell,
@@ -490,6 +603,15 @@ fn table_row(row: &TrafficRow, is_last_child: bool, is_selected: bool) -> Row<'s
     }
 }
 
+fn watchlist_marker(label: Label) -> (char, Style) {
+    match label {
+        Label::Watched => ('*', Style::new().add_modifier(Modifier::BOLD)),
+        Label::Trusted => ('~', Style::new().add_modifier(Modifier::DIM)),
+        Label::Ignored => ('-', Style::new().add_modifier(Modifier::ITALIC)),
+    }
+}
+
+#[cfg(test)]
 fn truncate_domain_display_name(name: &str) -> String {
     truncate_chars(name, MAX_DOMAIN_DISPLAY_CHARS)
 }
@@ -543,6 +665,10 @@ fn visible_totals(rows: &[TrafficRow]) -> (u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attribution::{AttributionSource, Endpoint, EndpointKind};
+    use crate::packet::IpProtocol;
+    use std::num::NonZeroU32;
+    use std::time::UNIX_EPOCH;
 
     #[test]
     fn first_press_passes() {
@@ -611,6 +737,136 @@ mod tests {
     }
 
     #[test]
+    fn watchlist_shortcut_keys_map_to_actions() {
+        assert_eq!(
+            ui_action_for_key(KeyCode::Char('w')),
+            Some(UiAction::SetWatchlistLabel(Label::Watched))
+        );
+        assert_eq!(
+            ui_action_for_key(KeyCode::Char('t')),
+            Some(UiAction::SetWatchlistLabel(Label::Trusted))
+        );
+        assert_eq!(
+            ui_action_for_key(KeyCode::Char('x')),
+            Some(UiAction::SetWatchlistLabel(Label::Ignored))
+        );
+        assert_eq!(
+            ui_action_for_key(KeyCode::Char('r')),
+            Some(UiAction::RemoveWatchlistRule)
+        );
+        assert_eq!(
+            ui_action_for_key(KeyCode::Char('g')),
+            Some(UiAction::ToggleFlowFilter)
+        );
+    }
+
+    #[test]
+    fn help_text_mentions_watchlist_shortcuts() {
+        let text = help_text();
+
+        assert!(text.contains("w       Mark selected row as watched"));
+        assert!(text.contains("t       Mark selected row as trusted"));
+        assert!(text.contains("x       Mark selected row as ignored"));
+        assert!(text.contains("r       Remove selected row watchlist rule"));
+        assert!(text.contains("g       Cycle flow filter"));
+    }
+
+    #[test]
+    fn visible_totals_sum_group_rows_without_double_counting_children() {
+        let rows = vec![
+            traffic_row("example.com", true, 400, 40),
+            traffic_row("api.example.com", false, 100, 10),
+            traffic_row("cdn.example.com", false, 300, 30),
+            traffic_row("other.test", true, 200, 20),
+            traffic_row("api.other.test", false, 200, 20),
+        ];
+
+        assert_eq!(visible_totals(&rows), (600, 60));
+    }
+
+    #[test]
+    fn metadata_text_includes_watchlist_label() {
+        let view = TrafficView {
+            rows: vec![TrafficRow {
+                endpoint: Endpoint {
+                    kind: EndpointKind::Domain,
+                    name: "api.example.com".to_string(),
+                    source: AttributionSource::TlsSni,
+                    protocol: IpProtocol::Tcp,
+                },
+                display_name: "api.example.com".to_string(),
+                depth: 1,
+                is_group: false,
+                download_total: 100,
+                upload_total: 20,
+                download_rate: 0.0,
+                upload_rate: 0.0,
+                last_seen: UNIX_EPOCH + Duration::from_secs(120),
+                watchlist_label: Some(MatchedLabel {
+                    rule_id: NonZeroU32::new(7).unwrap(),
+                    label: Label::Watched,
+                    specificity: 9_999,
+                }),
+                watchlist_label_in: None,
+                watchlist_label_out: None,
+            }],
+            capture_status: CaptureStatus::NoInterface,
+            metadata_events: Vec::new(),
+            watchlist_rules: Vec::new(),
+            watchlist_filter: WatchlistFilter::Default,
+            flow_filter: FlowFilter::All,
+        };
+
+        let text = metadata_text(&view, 0);
+
+        assert!(text.contains("Watchlist: watched (rule #7)"));
+    }
+
+    #[test]
+    fn metadata_text_includes_watchlist_rule_target_detail() {
+        let view = TrafficView {
+            rows: vec![TrafficRow {
+                endpoint: Endpoint {
+                    kind: EndpointKind::Domain,
+                    name: "api.example.com".to_string(),
+                    source: AttributionSource::TlsSni,
+                    protocol: IpProtocol::Tcp,
+                },
+                display_name: "api.example.com".to_string(),
+                depth: 1,
+                is_group: false,
+                download_total: 100,
+                upload_total: 20,
+                download_rate: 0.0,
+                upload_rate: 0.0,
+                last_seen: UNIX_EPOCH + Duration::from_secs(120),
+                watchlist_label: Some(MatchedLabel {
+                    rule_id: NonZeroU32::new(7).unwrap(),
+                    label: Label::Trusted,
+                    specificity: 9_999,
+                }),
+                watchlist_label_in: None,
+                watchlist_label_out: None,
+            }],
+            capture_status: CaptureStatus::NoInterface,
+            metadata_events: Vec::new(),
+            watchlist_rules: vec![WatchlistRuleSnapshot {
+                id: NonZeroU32::new(7).unwrap(),
+                target_kind: "exact_domain".to_string(),
+                target_value: "api.example.com".to_string(),
+                protocol: Some("tcp".to_string()),
+                direction: None,
+            }],
+            watchlist_filter: WatchlistFilter::Default,
+            flow_filter: FlowFilter::All,
+        };
+
+        let text = metadata_text(&view, 0);
+
+        assert!(text.contains("Watchlist: trusted (rule #7, exact_domain:api.example.com, tcp)"));
+    }
+
+    #[test]
     fn truncates_long_domain_display_names_with_ellipsis() {
         assert_eq!(
             truncate_domain_display_name("k8s-ingressn-nginxing-1501ca8f91-1c71765a.example.com"),
@@ -624,5 +880,32 @@ mod tests {
             truncate_domain_display_name("api.anthropic.com"),
             "api.anthropic.com"
         );
+    }
+
+    fn traffic_row(
+        name: &str,
+        is_group: bool,
+        download_total: u64,
+        upload_total: u64,
+    ) -> TrafficRow {
+        TrafficRow {
+            endpoint: Endpoint {
+                kind: EndpointKind::Domain,
+                name: name.to_string(),
+                source: AttributionSource::TlsSni,
+                protocol: IpProtocol::Tcp,
+            },
+            display_name: name.to_string(),
+            depth: if is_group { 0 } else { 1 },
+            is_group,
+            download_total,
+            upload_total,
+            download_rate: 0.0,
+            upload_rate: 0.0,
+            last_seen: UNIX_EPOCH,
+            watchlist_label: None,
+            watchlist_label_in: None,
+            watchlist_label_out: None,
+        }
     }
 }

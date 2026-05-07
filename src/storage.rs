@@ -1,8 +1,13 @@
 use crate::app::{TrafficSnapshot, canonical_domain_group, ip_child_name, ip_group_name};
 use crate::attribution::{AttributionSource, EndpointKind};
-use crate::format::format_bits_from_bytes;
+use crate::format::format_bytes;
 use crate::packet::IpProtocol;
-use rusqlite::{Connection, Row, params};
+use crate::watchlist::{
+    Label, Rule, RuleDirection, RuleTarget, WatchlistEngine, parse_protocol_storage,
+    protocol_storage_key,
+};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
@@ -154,6 +159,7 @@ impl Storage {
         let domain_detail_rows = self.monthly_detail_rows(month, "domain")?;
         let ip_detail_rows = self.monthly_detail_rows(month, "ip")?;
         let attribution_rows = self.monthly_attribution_rows(month)?;
+        let watchlist_rows = self.monthly_watchlist_rows(month)?;
         let summary = ReportSummary::from_rows(month, &domain_rows, &ip_rows)?;
         let all_rows = all_report_rows(&domain_rows, &ip_rows);
         let mut markdown = format!("# Magnetar Monthly Usage - {month}\n\n");
@@ -173,6 +179,8 @@ impl Storage {
         );
         markdown.push_str("\n## Attribution Summary\n\n");
         push_attribution_table(&mut markdown, &attribution_rows);
+        markdown.push_str("\n## Watchlist Summary\n\n");
+        push_watchlist_table(&mut markdown, &watchlist_rows);
         markdown.push_str("\n## Usage Notes\n\n");
         push_usage_notes(&mut markdown, &domain_rows, &ip_rows);
         markdown.push_str("## Grouped Traffic Detail\n\n");
@@ -205,6 +213,57 @@ impl Storage {
         let rows = statement.query_map(params![month], map_traffic_snapshot)?;
 
         rows.collect()
+    }
+
+    fn monthly_watchlist_rows(&self, month: &str) -> rusqlite::Result<Vec<WatchlistReportRow>> {
+        let engine = WatchlistEngine::from_rules(self.list_watchlist_rules()?);
+        let mut rows = Vec::<WatchlistReportRow>::new();
+
+        for snapshot in self.load_month(month)? {
+            if !matches!(
+                snapshot.endpoint.kind,
+                EndpointKind::Domain | EndpointKind::Ip
+            ) {
+                continue;
+            }
+            let in_match = (snapshot.download_delta > 0)
+                .then(|| {
+                    engine.match_endpoint_direction(
+                        &snapshot.endpoint,
+                        crate::packet::TrafficDirection::Download,
+                    )
+                })
+                .flatten();
+            let out_match = (snapshot.upload_delta > 0)
+                .then(|| {
+                    engine.match_endpoint_direction(
+                        &snapshot.endpoint,
+                        crate::packet::TrafficDirection::Upload,
+                    )
+                })
+                .flatten();
+
+            if in_match == out_match {
+                if let Some(matched) = in_match {
+                    add_watchlist_report_row(
+                        &mut rows,
+                        matched.label,
+                        snapshot.download_delta,
+                        snapshot.upload_delta,
+                    );
+                }
+            } else {
+                if let Some(matched) = in_match {
+                    add_watchlist_report_row(&mut rows, matched.label, snapshot.download_delta, 0);
+                }
+                if let Some(matched) = out_match {
+                    add_watchlist_report_row(&mut rows, matched.label, 0, snapshot.upload_delta);
+                }
+            }
+        }
+
+        rows.sort_by_key(|row| label_rank(row.label));
+        Ok(rows)
     }
 
     fn monthly_attribution_rows(&self, month: &str) -> rusqlite::Result<Vec<AttributionReportRow>> {
@@ -309,7 +368,190 @@ impl Storage {
                     attribution_source,
                     protocol
                 )
+            );
+            CREATE TABLE IF NOT EXISTS watchlist_rules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                target_kind TEXT NOT NULL,
+                target_value TEXT NOT NULL,
+                label TEXT NOT NULL,
+                protocol TEXT,
+                direction TEXT,
+                created_at INTEGER NOT NULL,
+                UNIQUE(target_kind, target_value, protocol, direction)
             );",
+        )?;
+        self.migrate_watchlist_direction()
+    }
+
+    pub fn add_watchlist_rule(
+        &self,
+        target: &RuleTarget,
+        label: Label,
+        protocol: Option<IpProtocol>,
+        direction: Option<RuleDirection>,
+    ) -> rusqlite::Result<NonZeroU32> {
+        let now = epoch_seconds(SystemTime::now());
+        let protocol_value = protocol.map(protocol_storage_key);
+        let direction_value = direction.map(RuleDirection::as_str);
+        self.conn.execute(
+            "INSERT INTO watchlist_rules (target_kind, target_value, label, protocol, direction, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                target.kind_str(),
+                target.value_str(),
+                label.as_str(),
+                protocol_value,
+                direction_value,
+                now,
+            ],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        u32::try_from(id)
+            .ok()
+            .and_then(NonZeroU32::new)
+            .ok_or_else(|| rusqlite::Error::IntegralValueOutOfRange(0, id))
+    }
+
+    pub fn set_watchlist_rule(
+        &self,
+        target: &RuleTarget,
+        label: Label,
+        protocol: Option<IpProtocol>,
+        direction: Option<RuleDirection>,
+    ) -> rusqlite::Result<NonZeroU32> {
+        let target_kind = target.kind_str();
+        let target_value = target.value_str();
+        let protocol_value = protocol.map(protocol_storage_key);
+        let direction_value = direction.map(RuleDirection::as_str);
+        let existing: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id
+                 FROM watchlist_rules
+                 WHERE target_kind = ?1
+                   AND target_value = ?2
+                   AND ((protocol IS NULL AND ?3 IS NULL) OR protocol = ?3)
+                   AND ((direction IS NULL AND ?4 IS NULL) OR direction = ?4)",
+                params![target_kind, target_value, protocol_value, direction_value],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        if let Some(id) = existing {
+            self.conn.execute(
+                "UPDATE watchlist_rules
+                 SET label = ?1
+                 WHERE id = ?2",
+                params![label.as_str(), id],
+            )?;
+            return nonzero_id(id);
+        }
+
+        self.add_watchlist_rule(target, label, protocol, direction)
+    }
+
+    pub fn remove_watchlist_rule(&self, id: NonZeroU32) -> rusqlite::Result<bool> {
+        let affected = self.conn.execute(
+            "DELETE FROM watchlist_rules WHERE id = ?1",
+            params![id.get()],
+        )?;
+        Ok(affected > 0)
+    }
+
+    pub fn list_watchlist_rules(&self) -> rusqlite::Result<Vec<Rule>> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, target_kind, target_value, label, protocol, direction, created_at
+             FROM watchlist_rules
+             ORDER BY id",
+        )?;
+        let rows = statement.query_map([], |row| {
+            let id: i64 = row.get(0)?;
+            let target_kind: String = row.get(1)?;
+            let target_value: String = row.get(2)?;
+            let label_str: String = row.get(3)?;
+            let protocol_value: Option<String> = row.get(4)?;
+            let direction_value: Option<String> = row.get(5)?;
+            let created_at: i64 = row.get(6)?;
+
+            let id = u32::try_from(id)
+                .ok()
+                .and_then(NonZeroU32::new)
+                .ok_or_else(|| rusqlite::Error::IntegralValueOutOfRange(0, id))?;
+            let target = RuleTarget::from_storage(&target_kind, &target_value).map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Text,
+                    err.into(),
+                )
+            })?;
+            let label = Label::parse(&label_str).ok_or_else(|| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    3,
+                    rusqlite::types::Type::Text,
+                    format!("unknown label '{label_str}'").into(),
+                )
+            })?;
+            let protocol = match protocol_value {
+                None => None,
+                Some(value) => Some(parse_protocol_storage(&value).map_err(|err| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        4,
+                        rusqlite::types::Type::Text,
+                        err.into(),
+                    )
+                })?),
+            };
+            let direction = match direction_value {
+                None => None,
+                Some(value) => Some(RuleDirection::parse(&value).ok_or_else(|| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        5,
+                        rusqlite::types::Type::Text,
+                        format!("unknown direction '{value}'").into(),
+                    )
+                })?),
+            };
+            let created_at = UNIX_EPOCH
+                .checked_add(Duration::from_secs(created_at.max(0) as u64))
+                .unwrap_or(UNIX_EPOCH);
+
+            Ok(Rule {
+                id,
+                target,
+                label,
+                protocol,
+                direction,
+                created_at,
+            })
+        })?;
+        rows.collect()
+    }
+
+    fn migrate_watchlist_direction(&self) -> rusqlite::Result<()> {
+        if table_has_column(&self.conn, "watchlist_rules", "direction")? {
+            return Ok(());
+        }
+
+        self.conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE watchlist_rules RENAME TO watchlist_rules_old;
+             CREATE TABLE watchlist_rules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                target_kind TEXT NOT NULL,
+                target_value TEXT NOT NULL,
+                label TEXT NOT NULL,
+                protocol TEXT,
+                direction TEXT,
+                created_at INTEGER NOT NULL,
+                UNIQUE(target_kind, target_value, protocol, direction)
+             );
+             INSERT INTO watchlist_rules (
+                id, target_kind, target_value, label, protocol, direction, created_at
+             )
+             SELECT id, target_kind, target_value, label, protocol, NULL, created_at
+             FROM watchlist_rules_old;
+             DROP TABLE watchlist_rules_old;
+             COMMIT;",
         )
     }
 }
@@ -324,6 +566,13 @@ struct ReportRow {
 
 struct AttributionReportRow {
     source: String,
+    row_count: u64,
+    download_bytes: u64,
+    upload_bytes: u64,
+}
+
+struct WatchlistReportRow {
+    label: Label,
     row_count: u64,
     download_bytes: u64,
     upload_bytes: u64,
@@ -377,27 +626,27 @@ fn push_summary_table(markdown: &mut String, summary: &ReportSummary) {
     ));
     markdown.push_str(&format!(
         "| Total Downloaded | {} |\n",
-        format_bits_from_bytes(summary.total_download)
+        format_bytes(summary.total_download)
     ));
     markdown.push_str(&format!(
         "| Total Uploaded | {} |\n",
-        format_bits_from_bytes(summary.total_upload)
+        format_bytes(summary.total_upload)
     ));
     markdown.push_str(&format!(
         "| Total Traffic | {} |\n",
-        format_bits_from_bytes(summary.total())
+        format_bytes(summary.total())
     ));
     markdown.push_str(&format!(
         "| Average Daily Download | {} |\n",
-        format_bits_from_bytes(summary.average_daily_download)
+        format_bytes(summary.average_daily_download)
     ));
     markdown.push_str(&format!(
         "| Average Daily Upload | {} |\n",
-        format_bits_from_bytes(summary.average_daily_upload)
+        format_bytes(summary.average_daily_upload)
     ));
     markdown.push_str(&format!(
         "| Average Daily Traffic | {} |\n",
-        format_bits_from_bytes(summary.average_daily_total())
+        format_bytes(summary.average_daily_total())
     ));
     markdown.push_str(&format!(
         "| Active Domain Groups | {} |\n",
@@ -426,9 +675,9 @@ fn push_report_table(markdown: &mut String, rows: &[ReportRow]) {
         markdown.push_str(&format!(
             "| {} | {} | {} | {} | {} | {} |\n",
             escape_markdown_table_cell(&row.endpoint),
-            format_bits_from_bytes(row.download_bytes),
-            format_bits_from_bytes(row.upload_bytes),
-            format_bits_from_bytes(total),
+            format_bytes(row.download_bytes),
+            format_bytes(row.upload_bytes),
+            format_bytes(total),
             escape_markdown_table_cell(&row.last_seen),
             escape_markdown_table_cell(&row.sources),
         ));
@@ -466,7 +715,7 @@ fn push_ranked_table_by(
             "| {} | {} | {} | {} | {} |\n",
             index + 1,
             escape_markdown_table_cell(&row.endpoint),
-            format_bits_from_bytes(value(row)),
+            format_bytes(value(row)),
             format_share(value(row), total),
             escape_markdown_table_cell(&row.sources),
         ));
@@ -485,9 +734,9 @@ fn push_grouped_detail(markdown: &mut String, rows: &[ReportRow], kind: &str) {
         markdown.push_str(&format!(
             "| Group: {} | Group | {} | {} | {} | {} |\n",
             escape_markdown_table_cell(&group.name),
-            format_bits_from_bytes(group.download_bytes),
-            format_bits_from_bytes(group.upload_bytes),
-            format_bits_from_bytes(group.total_bytes()),
+            format_bytes(group.download_bytes),
+            format_bytes(group.upload_bytes),
+            format_bytes(group.total_bytes()),
             escape_markdown_table_cell(&group.last_seen),
         ));
 
@@ -502,9 +751,9 @@ fn push_grouped_detail(markdown: &mut String, rows: &[ReportRow], kind: &str) {
                 branch,
                 escape_markdown_table_cell(&group_child_name(row, kind)),
                 escape_markdown_table_cell(&row.sources),
-                format_bits_from_bytes(row.download_bytes),
-                format_bits_from_bytes(row.upload_bytes),
-                format_bits_from_bytes(row.download_bytes + row.upload_bytes),
+                format_bytes(row.download_bytes),
+                format_bytes(row.upload_bytes),
+                format_bytes(row.download_bytes + row.upload_bytes),
                 escape_markdown_table_cell(&row.last_seen),
             ));
         }
@@ -604,10 +853,58 @@ fn push_attribution_table(markdown: &mut String, rows: &[AttributionReportRow]) 
             "| {} | {} | {} | {} | {} |\n",
             escape_markdown_table_cell(&row.source),
             row.row_count,
-            format_bits_from_bytes(row.download_bytes),
-            format_bits_from_bytes(row.upload_bytes),
+            format_bytes(row.download_bytes),
+            format_bytes(row.upload_bytes),
             attribution_note(&row.source),
         ));
+    }
+}
+
+fn push_watchlist_table(markdown: &mut String, rows: &[WatchlistReportRow]) {
+    if rows.is_empty() {
+        markdown.push_str("_No watchlist matches._\n");
+        return;
+    }
+
+    markdown.push_str("| Label | Rows | Downloaded | Uploaded | Total |\n");
+    markdown.push_str("| --- | ---: | ---: | ---: | ---: |\n");
+    for row in rows {
+        markdown.push_str(&format!(
+            "| {} | {} | {} | {} | {} |\n",
+            row.label.as_str(),
+            row.row_count,
+            format_bytes(row.download_bytes),
+            format_bytes(row.upload_bytes),
+            format_bytes(row.download_bytes + row.upload_bytes),
+        ));
+    }
+}
+
+fn add_watchlist_report_row(
+    rows: &mut Vec<WatchlistReportRow>,
+    label: Label,
+    download_bytes: u64,
+    upload_bytes: u64,
+) {
+    let Some(existing) = rows.iter_mut().find(|row| row.label == label) else {
+        rows.push(WatchlistReportRow {
+            label,
+            row_count: 1,
+            download_bytes,
+            upload_bytes,
+        });
+        return;
+    };
+    existing.row_count += 1;
+    existing.download_bytes += download_bytes;
+    existing.upload_bytes += upload_bytes;
+}
+
+fn label_rank(label: Label) -> u8 {
+    match label {
+        Label::Watched => 0,
+        Label::Trusted => 1,
+        Label::Ignored => 2,
     }
 }
 
@@ -617,7 +914,7 @@ fn push_usage_notes(markdown: &mut String, domains: &[ReportRow], ips: &[ReportR
         markdown.push_str(&format!(
             "- `{}` is the largest domain group with {} total traffic.\n",
             escape_markdown_table_cell(&top_domain.name),
-            format_bits_from_bytes(top_domain.total_bytes()),
+            format_bytes(top_domain.total_bytes()),
         ));
     } else {
         markdown.push_str("- No domain traffic was recorded for this month.\n");
@@ -628,7 +925,7 @@ fn push_usage_notes(markdown: &mut String, domains: &[ReportRow], ips: &[ReportR
         markdown.push_str(&format!(
             "- `{}` is the largest upload contributor with {} uploaded.\n",
             escape_markdown_table_cell(&top_upload.endpoint),
-            format_bits_from_bytes(top_upload.upload_bytes),
+            format_bytes(top_upload.upload_bytes),
         ));
     }
 
@@ -869,6 +1166,28 @@ fn parse_protocol(value: &str) -> IpProtocol {
     }
 }
 
+fn nonzero_id(id: i64) -> rusqlite::Result<NonZeroU32> {
+    u32::try_from(id)
+        .ok()
+        .and_then(NonZeroU32::new)
+        .ok_or(rusqlite::Error::IntegralValueOutOfRange(0, id))
+}
+
+fn table_has_column(
+    conn: &Connection,
+    table_name: &str,
+    column_name: &str,
+) -> rusqlite::Result<bool> {
+    let mut statement = conn.prepare(&format!("PRAGMA table_info({table_name})"))?;
+    let columns = statement.query_map([], |row| row.get::<_, String>(1))?;
+    for column in columns {
+        if column? == column_name {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -971,8 +1290,8 @@ mod tests {
         assert!(report.contains("## Usage Notes"));
         assert!(report.contains("## Grouped Traffic Detail"));
         assert!(report.contains("example.com"));
-        assert!(report.contains("1.0 Mb"));
-        assert!(report.contains("2.0 Mb"));
+        assert!(report.contains("125.0 KB"));
+        assert!(report.contains("250.0 KB"));
     }
 
     #[test]
@@ -1000,8 +1319,8 @@ mod tests {
             sum_upload_refs(&all_rows),
         );
 
-        assert!(markdown.contains("| 1 | 192.0.2.1:443 | 720 b | 90.0% | raw_ip |"));
-        assert!(markdown.contains("| 2 | example.com | 80 b | 10.0% | tls_sni |"));
+        assert!(markdown.contains("| 1 | 192.0.2.1:443 | 90 B | 90.0% | raw_ip |"));
+        assert!(markdown.contains("| 2 | example.com | 10 B | 10.0% | tls_sni |"));
     }
 
     #[test]
@@ -1027,9 +1346,119 @@ mod tests {
         let generated = storage.generate_monthly_reports().unwrap();
         let report = fs::read_to_string(&generated[0]).unwrap();
 
-        assert!(report.contains("| Total Downloaded | 1.0 Mb |"));
-        assert!(report.contains("| Total Uploaded | 2.0 Mb |"));
+        assert!(report.contains("| Total Downloaded | 125.0 KB |"));
+        assert!(report.contains("| Total Uploaded | 250.0 KB |"));
         assert!(!report.contains("dns_traffic"));
+    }
+
+    #[test]
+    fn monthly_report_includes_watchlist_summary_without_changing_totals() {
+        let storage = Storage {
+            conn: Connection::open_in_memory().unwrap(),
+            reports_dir: temp_reports_dir("watchlist-report"),
+        };
+        storage.migrate().unwrap();
+        storage
+            .add_watchlist_rule(
+                &RuleTarget::DomainSuffix("example.com".to_string()),
+                Label::Watched,
+                None,
+                None,
+            )
+            .unwrap();
+        storage
+            .conn
+            .execute(
+                "INSERT INTO traffic_buckets (
+                    bucket_start, endpoint_kind, endpoint, attribution_source, protocol,
+                    download_bytes, upload_bytes, first_seen, last_seen
+                ) VALUES
+                    (?1, 'domain', 'api.example.com', 'tls_sni', 'tcp', 125000, 250000, ?1, ?1),
+                    (?1, 'domain', 'other.test', 'tls_sni', 'tcp', 1000, 2000, ?1, ?1)",
+                params![1_704_067_200i64],
+            )
+            .unwrap();
+
+        let generated = storage.generate_monthly_reports().unwrap();
+        let report = fs::read_to_string(&generated[0]).unwrap();
+
+        assert!(report.contains("## Watchlist Summary"));
+        assert!(report.contains("| watched | 1 | 125.0 KB | 250.0 KB | 375.0 KB |"));
+        assert!(report.contains("| Total Downloaded | 126.0 KB |"));
+        assert!(report.contains("| Total Uploaded | 252.0 KB |"));
+    }
+
+    #[test]
+    fn set_watchlist_rule_inserts_and_updates_existing_rule() {
+        let storage = Storage {
+            conn: Connection::open_in_memory().unwrap(),
+            reports_dir: temp_reports_dir("watchlist-set"),
+        };
+        storage.migrate().unwrap();
+        let target = RuleTarget::ExactDomain("api.example.com".to_string());
+
+        let id = storage
+            .set_watchlist_rule(&target, Label::Watched, None, None)
+            .unwrap();
+        let updated = storage
+            .set_watchlist_rule(&target, Label::Trusted, None, None)
+            .unwrap();
+        let rules = storage.list_watchlist_rules().unwrap();
+
+        assert_eq!(updated, id);
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].label, Label::Trusted);
+    }
+
+    #[test]
+    fn set_watchlist_rule_keeps_protocol_specific_rules_separate() {
+        let storage = Storage {
+            conn: Connection::open_in_memory().unwrap(),
+            reports_dir: temp_reports_dir("watchlist-set-protocol"),
+        };
+        storage.migrate().unwrap();
+        let target = RuleTarget::ExactDomain("api.example.com".to_string());
+
+        let tcp = storage
+            .set_watchlist_rule(&target, Label::Watched, Some(IpProtocol::Tcp), None)
+            .unwrap();
+        let udp = storage
+            .set_watchlist_rule(&target, Label::Ignored, Some(IpProtocol::Udp), None)
+            .unwrap();
+
+        assert_ne!(tcp, udp);
+        assert_eq!(storage.list_watchlist_rules().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn set_watchlist_rule_keeps_direction_specific_rules_separate() {
+        let storage = Storage {
+            conn: Connection::open_in_memory().unwrap(),
+            reports_dir: temp_reports_dir("watchlist-set-direction"),
+        };
+        storage.migrate().unwrap();
+        let target = RuleTarget::ExactDomain("api.example.com".to_string());
+
+        let inbound = storage
+            .set_watchlist_rule(&target, Label::Trusted, None, Some(RuleDirection::In))
+            .unwrap();
+        let outbound = storage
+            .set_watchlist_rule(&target, Label::Watched, None, Some(RuleDirection::Out))
+            .unwrap();
+        let rules = storage.list_watchlist_rules().unwrap();
+
+        assert_ne!(inbound, outbound);
+        assert_eq!(rules.len(), 2);
+        assert!(
+            rules
+                .iter()
+                .any(|rule| rule.direction == Some(RuleDirection::In))
+        );
+        assert!(
+            rules
+                .iter()
+                .any(|rule| rule.direction == Some(RuleDirection::Out))
+        );
     }
 
     fn temp_reports_dir(name: &str) -> PathBuf {

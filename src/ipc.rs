@@ -1,24 +1,49 @@
-use crate::app::{LiveSnapshot, rows_from_endpoint_snapshots};
+use crate::app::{LiveSnapshot, WatchlistFilter, rows_from_endpoint_snapshots};
 use crate::capture::CaptureStatus;
+use crate::packet::IpProtocol;
 use crate::ui::TrafficView;
+use crate::watchlist::{Label, RuleDirection, RuleTarget};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
+use std::num::NonZeroU32;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const SNAPSHOT_REQUEST: &str = "snapshot";
 const IPC_READ_TIMEOUT: Duration = Duration::from_millis(10);
 const IPC_WRITE_TIMEOUT: Duration = Duration::from_millis(10);
 const MAX_CLIENTS_PER_TICK: usize = 8;
 
-#[derive(Debug, Serialize, Deserialize)]
-struct IpcRequest {
-    #[serde(rename = "type")]
-    message_type: String,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum IpcRequest {
+    Snapshot,
+    WatchlistSet {
+        target_kind: String,
+        target_value: String,
+        label: Label,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        protocol: Option<IpProtocol>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direction: Option<RuleDirection>,
+    },
+    WatchlistRemove {
+        rule_id: NonZeroU32,
+    },
+}
+
+pub enum IpcServerResponse {
+    Snapshot(LiveSnapshot),
+    Edit(IpcEditResponse),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IpcEditResponse {
+    pub ok: bool,
+    pub message: String,
 }
 
 pub struct IpcServer {
@@ -56,21 +81,17 @@ impl IpcServer {
         self.listener.as_raw_fd()
     }
 
-    pub fn serve_pending<F>(&self, build_snapshot: F) -> io::Result<()>
+    pub fn serve_pending<F>(&self, mut handle_request: F) -> io::Result<()>
     where
-        F: FnOnce() -> LiveSnapshot,
+        F: FnMut(IpcRequest) -> IpcServerResponse,
     {
-        let mut snapshot: Option<LiveSnapshot> = None;
-        let mut build = Some(build_snapshot);
         for _ in 0..MAX_CLIENTS_PER_TICK {
             match self.listener.accept() {
                 Ok((mut stream, _)) => {
-                    if snapshot.is_none() {
-                        snapshot = Some((build.take().expect("build_snapshot consumed once"))());
-                    }
                     stream.set_read_timeout(Some(IPC_READ_TIMEOUT))?;
                     stream.set_write_timeout(Some(IPC_WRITE_TIMEOUT))?;
-                    write_snapshot(&mut stream, snapshot.as_ref().unwrap())?;
+                    let request = read_request(&mut stream)?;
+                    write_response(&mut stream, &handle_request(request))?;
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(()),
                 Err(err) => return Err(err),
@@ -82,27 +103,55 @@ impl IpcServer {
 }
 
 pub fn fetch_snapshot(path: &Path) -> io::Result<LiveSnapshot> {
-    let mut stream = UnixStream::connect(path)?;
-    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
-    stream.write_all(br#"{"type":"snapshot"}"#)?;
-    stream.write_all(b"\n")?;
-    stream.flush()?;
+    let line = send_request(path, &IpcRequest::Snapshot)?;
+    serde_json::from_str(&line).map_err(invalid_data)
+}
 
-    let mut line = String::new();
-    let mut reader = BufReader::new(stream);
-    reader.read_line(&mut line)?;
+pub fn send_watchlist_set(
+    path: &Path,
+    target: &RuleTarget,
+    label: Label,
+    protocol: Option<IpProtocol>,
+    direction: Option<RuleDirection>,
+) -> io::Result<IpcEditResponse> {
+    let line = send_request(
+        path,
+        &IpcRequest::WatchlistSet {
+            target_kind: target.kind_str().to_string(),
+            target_value: target.value_str(),
+            label,
+            protocol,
+            direction,
+        },
+    )?;
+    serde_json::from_str(&line).map_err(invalid_data)
+}
+
+pub fn send_watchlist_remove(path: &Path, rule_id: NonZeroU32) -> io::Result<IpcEditResponse> {
+    let line = send_request(path, &IpcRequest::WatchlistRemove { rule_id })?;
     serde_json::from_str(&line).map_err(invalid_data)
 }
 
 pub fn snapshot_to_view(
     snapshot: &LiveSnapshot,
     show_hidden: bool,
+    watchlist_filter: WatchlistFilter,
+    flow_filter: crate::app::FlowFilter,
     sort_mode: crate::app::SortMode,
 ) -> TrafficView {
     TrafficView {
-        rows: rows_from_endpoint_snapshots(&snapshot.endpoints, show_hidden, sort_mode),
+        rows: rows_from_endpoint_snapshots(
+            &snapshot.endpoints,
+            show_hidden,
+            watchlist_filter,
+            flow_filter,
+            sort_mode,
+        ),
         capture_status: snapshot.capture_status.clone(),
         metadata_events: snapshot.metadata_events.clone(),
+        watchlist_rules: snapshot.watchlist_rules.clone(),
+        flow_filter,
+        watchlist_filter,
     }
 }
 
@@ -111,25 +160,88 @@ pub fn unavailable_view() -> TrafficView {
         rows: Vec::new(),
         capture_status: CaptureStatus::Reconnecting,
         metadata_events: Vec::new(),
+        watchlist_rules: Vec::new(),
+        flow_filter: crate::app::FlowFilter::All,
+        watchlist_filter: WatchlistFilter::Default,
     }
 }
 
-fn write_snapshot(stream: &mut UnixStream, snapshot: &LiveSnapshot) -> io::Result<()> {
+fn send_request(path: &Path, request: &IpcRequest) -> io::Result<String> {
+    let mut stream = UnixStream::connect(path)?;
+    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+    serde_json::to_writer(&mut stream, request).map_err(invalid_data)?;
+    stream.write_all(b"\n")?;
+    stream.flush()?;
+
     let mut request = String::new();
-    BufReader::new(stream.try_clone()?).read_line(&mut request)?;
-    let request = serde_json::from_str::<IpcRequest>(&request).map_err(invalid_data)?;
-    if request.message_type != SNAPSHOT_REQUEST {
+    let read = BufReader::new(stream).read_line(&mut request)?;
+    if read == 0 {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "unknown IPC request",
+            io::ErrorKind::UnexpectedEof,
+            "empty IPC response",
         ));
     }
+    Ok(request)
+}
 
-    serde_json::to_writer(&mut *stream, snapshot).map_err(invalid_data)?;
+fn read_request(stream: &mut UnixStream) -> io::Result<IpcRequest> {
+    let mut request = String::new();
+    BufReader::new(stream.try_clone()?).read_line(&mut request)?;
+    serde_json::from_str::<IpcRequest>(&request).map_err(invalid_data)
+}
+
+fn write_response(stream: &mut UnixStream, response: &IpcServerResponse) -> io::Result<()> {
+    match response {
+        IpcServerResponse::Snapshot(snapshot) => {
+            serde_json::to_writer(&mut *stream, snapshot).map_err(invalid_data)?;
+        }
+        IpcServerResponse::Edit(response) => {
+            serde_json::to_writer(&mut *stream, response).map_err(invalid_data)?;
+        }
+    }
     stream.write_all(b"\n")?;
     stream.flush()
 }
 
 fn invalid_data(err: impl std::error::Error + Send + Sync + 'static) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watchlist_set_request_uses_snake_case_type() {
+        let request = IpcRequest::WatchlistSet {
+            target_kind: "exact_domain".to_string(),
+            target_value: "api.example.com".to_string(),
+            label: Label::Trusted,
+            protocol: None,
+            direction: None,
+        };
+
+        let json = serde_json::to_string(&request).unwrap();
+
+        assert!(json.contains(r#""type":"watchlist_set""#));
+        assert!(json.contains(r#""label":"trusted""#));
+        assert!(!json.contains("protocol"));
+        assert_eq!(serde_json::from_str::<IpcRequest>(&json).unwrap(), request);
+    }
+
+    #[test]
+    fn edit_response_round_trips() {
+        let response = IpcEditResponse {
+            ok: true,
+            message: "Set trusted rule for api.example.com".to_string(),
+        };
+
+        let json = serde_json::to_string(&response).unwrap();
+
+        assert_eq!(
+            serde_json::from_str::<IpcEditResponse>(&json).unwrap(),
+            response
+        );
+    }
 }

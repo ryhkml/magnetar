@@ -2,10 +2,14 @@ use crate::attribution::{AttributionSource, Attributor, Endpoint, EndpointKind};
 use crate::capture::CaptureStatus;
 use crate::packet::{ConnectionKey, IpProtocol, Packet, TrafficDirection};
 use crate::storage::Storage;
+use crate::watchlist::{
+    Label, MatchedLabel, RuleDirection, WatchlistEngine, WatchlistRuleSnapshot,
+};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const RATE_WINDOW: Duration = Duration::from_secs(5);
@@ -27,6 +31,76 @@ pub enum SortMode {
     Name,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchlistFilter {
+    Default,
+    All,
+    Watched,
+    Trusted,
+    Ignored,
+    Unlabeled,
+}
+
+impl WatchlistFilter {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Default => Self::All,
+            Self::All => Self::Watched,
+            Self::Watched => Self::Trusted,
+            Self::Trusted => Self::Ignored,
+            Self::Ignored => Self::Unlabeled,
+            Self::Unlabeled => Self::Default,
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::All => "all",
+            Self::Watched => "watched",
+            Self::Trusted => "trusted",
+            Self::Ignored => "ignored",
+            Self::Unlabeled => "unlabeled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlowFilter {
+    All,
+    In,
+    Out,
+    InOut,
+}
+
+impl FlowFilter {
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::In,
+            Self::In => Self::Out,
+            Self::Out => Self::InOut,
+            Self::InOut => Self::All,
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::In => "in",
+            Self::Out => "out",
+            Self::InOut => "in/out",
+        }
+    }
+
+    pub fn rule_direction(self) -> Option<RuleDirection> {
+        match self {
+            Self::In => Some(RuleDirection::In),
+            Self::Out => Some(RuleDirection::Out),
+            Self::All | Self::InOut => None,
+        }
+    }
+}
+
 pub struct App {
     attributor: Attributor,
     counters: HashMap<Endpoint, Counter>,
@@ -35,7 +109,10 @@ pub struct App {
     metadata_events: VecDeque<PayloadMetadataEvent>,
     rate_started: Instant,
     last_connection_prune: Instant,
+    watchlist: Arc<WatchlistEngine>,
     show_hidden: bool,
+    watchlist_filter: WatchlistFilter,
+    flow_filter: FlowFilter,
     sort_mode: SortMode,
 }
 
@@ -47,6 +124,9 @@ struct Counter {
     flushed_upload: u64,
     first_seen: SystemTime,
     last_seen: SystemTime,
+    watchlist_label: Option<MatchedLabel>,
+    watchlist_label_in: Option<MatchedLabel>,
+    watchlist_label_out: Option<MatchedLabel>,
 }
 
 #[derive(Debug, Clone)]
@@ -151,6 +231,9 @@ pub struct TrafficRow {
     pub download_rate: f64,
     pub upload_rate: f64,
     pub last_seen: SystemTime,
+    pub watchlist_label: Option<MatchedLabel>,
+    pub watchlist_label_in: Option<MatchedLabel>,
+    pub watchlist_label_out: Option<MatchedLabel>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,6 +267,10 @@ pub struct LiveSnapshot {
     pub endpoints: Vec<EndpointUsageSnapshot>,
     #[serde(default)]
     pub metadata_events: Vec<PayloadMetadataEvent>,
+    #[serde(default)]
+    pub watchlist_editing: bool,
+    #[serde(default)]
+    pub watchlist_rules: Vec<WatchlistRuleSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,10 +281,20 @@ pub struct EndpointUsageSnapshot {
     pub download_rate: f64,
     pub upload_rate: f64,
     pub last_seen: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watchlist_label: Option<MatchedLabel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watchlist_label_in: Option<MatchedLabel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watchlist_label_out: Option<MatchedLabel>,
 }
 
 impl App {
     pub fn new(show_hidden: bool) -> Self {
+        Self::with_watchlist(show_hidden, Arc::new(WatchlistEngine::default()))
+    }
+
+    pub fn with_watchlist(show_hidden: bool, watchlist: Arc<WatchlistEngine>) -> Self {
         let now = Instant::now();
         Self {
             attributor: Attributor::default(),
@@ -207,7 +304,10 @@ impl App {
             metadata_events: VecDeque::new(),
             rate_started: now,
             last_connection_prune: now,
+            watchlist,
             show_hidden,
+            watchlist_filter: WatchlistFilter::Default,
+            flow_filter: FlowFilter::All,
             sort_mode: SortMode::DownloadRate,
         }
     }
@@ -236,14 +336,11 @@ impl App {
             self.cap_connection_endpoints();
         }
 
-        let counter = self.counters.entry(endpoint.clone()).or_insert(Counter {
-            download_total: 0,
-            upload_total: 0,
-            flushed_download: 0,
-            flushed_upload: 0,
-            first_seen: wall_time,
-            last_seen: wall_time,
-        });
+        let watchlist = &self.watchlist;
+        let counter = self
+            .counters
+            .entry(endpoint.clone())
+            .or_insert_with(|| new_counter(watchlist, &endpoint, wall_time, wall_time));
 
         match packet.direction {
             TrafficDirection::Download => counter.download_total += packet.byte_len,
@@ -275,13 +372,14 @@ impl App {
             return;
         };
 
-        let to_counter = self.counters.entry(to.clone()).or_insert(Counter {
-            download_total: 0,
-            upload_total: 0,
-            flushed_download: 0,
-            flushed_upload: 0,
-            first_seen: from_counter.first_seen,
-            last_seen: from_counter.last_seen,
+        let watchlist = &self.watchlist;
+        let to_counter = self.counters.entry(to.clone()).or_insert_with(|| {
+            new_counter(
+                watchlist,
+                to,
+                from_counter.first_seen,
+                from_counter.last_seen,
+            )
         });
 
         to_counter.download_total += from_counter.download_total;
@@ -290,6 +388,15 @@ impl App {
         to_counter.flushed_upload += from_counter.flushed_upload;
         to_counter.first_seen = to_counter.first_seen.min(from_counter.first_seen);
         to_counter.last_seen = to_counter.last_seen.max(from_counter.last_seen);
+        if to_counter.watchlist_label.is_none() {
+            to_counter.watchlist_label = from_counter.watchlist_label;
+        }
+        if to_counter.watchlist_label_in.is_none() {
+            to_counter.watchlist_label_in = from_counter.watchlist_label_in;
+        }
+        if to_counter.watchlist_label_out.is_none() {
+            to_counter.watchlist_label_out = from_counter.watchlist_label_out;
+        }
 
         if let Some(rate_counter) = self.rate_counters.remove(from) {
             self.rate_counters
@@ -309,13 +416,15 @@ impl App {
 
     pub fn restore(&mut self, snapshots: Vec<TrafficSnapshot>) {
         for snapshot in snapshots {
-            let counter = self.counters.entry(snapshot.endpoint).or_insert(Counter {
-                download_total: 0,
-                upload_total: 0,
-                flushed_download: 0,
-                flushed_upload: 0,
-                first_seen: snapshot.first_seen,
-                last_seen: snapshot.last_seen,
+            let endpoint = snapshot.endpoint;
+            let watchlist = &self.watchlist;
+            let counter = self.counters.entry(endpoint.clone()).or_insert_with(|| {
+                new_counter(
+                    watchlist,
+                    &endpoint,
+                    snapshot.first_seen,
+                    snapshot.last_seen,
+                )
             });
 
             counter.download_total += snapshot.download_delta;
@@ -331,7 +440,13 @@ impl App {
         self.prune_connection_endpoints(now);
         let endpoints = self.collect_endpoint_snapshots(now);
 
-        rows_from_endpoint_snapshots(&endpoints, self.show_hidden, self.sort_mode)
+        rows_from_endpoint_snapshots(
+            &endpoints,
+            self.show_hidden,
+            self.watchlist_filter,
+            self.flow_filter,
+            self.sort_mode,
+        )
     }
 
     pub fn live_snapshot(&mut self, now: Instant, capture_status: CaptureStatus) -> LiveSnapshot {
@@ -343,6 +458,8 @@ impl App {
             generated_at: epoch_seconds(SystemTime::now()),
             endpoints,
             metadata_events: self.metadata_events(),
+            watchlist_editing: true,
+            watchlist_rules: self.watchlist_rule_snapshots(),
         }
     }
 
@@ -359,6 +476,9 @@ impl App {
                     download_rate,
                     upload_rate,
                     last_seen: epoch_seconds(counter.last_seen),
+                    watchlist_label: counter.watchlist_label,
+                    watchlist_label_in: counter.watchlist_label_in,
+                    watchlist_label_out: counter.watchlist_label_out,
                 }
             })
             .collect()
@@ -366,6 +486,16 @@ impl App {
 
     pub fn metadata_events(&self) -> Vec<PayloadMetadataEvent> {
         self.metadata_events.iter().cloned().collect()
+    }
+
+    pub fn watchlist_rule_snapshots(&self) -> Vec<WatchlistRuleSnapshot> {
+        let mut rules = self
+            .watchlist
+            .rules()
+            .map(WatchlistRuleSnapshot::from)
+            .collect::<Vec<_>>();
+        rules.sort_by_key(|rule| rule.id.get());
+        rules
     }
 
     pub fn flush(&mut self, storage: &mut Storage) -> rusqlite::Result<()> {
@@ -395,6 +525,35 @@ impl App {
 
     pub fn show_hidden(&self) -> bool {
         self.show_hidden
+    }
+
+    pub fn cycle_watchlist_filter(&mut self) {
+        self.watchlist_filter = self.watchlist_filter.next();
+    }
+
+    pub fn watchlist_filter(&self) -> WatchlistFilter {
+        self.watchlist_filter
+    }
+
+    pub fn cycle_flow_filter(&mut self) {
+        self.flow_filter = self.flow_filter.next();
+    }
+
+    pub fn flow_filter(&self) -> FlowFilter {
+        self.flow_filter
+    }
+
+    pub fn replace_watchlist(&mut self, watchlist: Arc<WatchlistEngine>) {
+        let engine = Arc::clone(&watchlist);
+        for (endpoint, counter) in &mut self.counters {
+            counter.watchlist_label_in =
+                engine.match_endpoint_direction(endpoint, TrafficDirection::Download);
+            counter.watchlist_label_out =
+                engine.match_endpoint_direction(endpoint, TrafficDirection::Upload);
+            counter.watchlist_label =
+                resolve_watchlist_labels(counter.watchlist_label_in, counter.watchlist_label_out);
+        }
+        self.watchlist = watchlist;
     }
 
     pub fn sort_mode(&self) -> SortMode {
@@ -526,14 +685,71 @@ fn counter_is_flushed(counter: &Counter) -> bool {
         && counter.upload_total == counter.flushed_upload
 }
 
+fn new_counter(
+    watchlist: &WatchlistEngine,
+    endpoint: &Endpoint,
+    first_seen: SystemTime,
+    last_seen: SystemTime,
+) -> Counter {
+    let watchlist_label_in =
+        watchlist.match_endpoint_direction(endpoint, TrafficDirection::Download);
+    let watchlist_label_out =
+        watchlist.match_endpoint_direction(endpoint, TrafficDirection::Upload);
+    Counter {
+        download_total: 0,
+        upload_total: 0,
+        flushed_download: 0,
+        flushed_upload: 0,
+        first_seen,
+        last_seen,
+        watchlist_label: resolve_watchlist_labels(watchlist_label_in, watchlist_label_out),
+        watchlist_label_in,
+        watchlist_label_out,
+    }
+}
+
+fn resolve_watchlist_labels(
+    in_label: Option<MatchedLabel>,
+    out_label: Option<MatchedLabel>,
+) -> Option<MatchedLabel> {
+    let labels = [in_label, out_label]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    let max_score = labels.iter().map(|label| label.specificity).max()?;
+    let tied = labels
+        .into_iter()
+        .filter(|label| label.specificity == max_score)
+        .collect::<Vec<_>>();
+    let has_non_ignored = tied.iter().any(|label| label.label != Label::Ignored);
+    let pool = if has_non_ignored {
+        tied.into_iter()
+            .filter(|label| label.label != Label::Ignored)
+            .collect::<Vec<_>>()
+    } else {
+        tied
+    };
+    pool.into_iter().min_by_key(|label| match label.label {
+        Label::Watched => 0u8,
+        Label::Trusted => 1,
+        Label::Ignored => 2,
+    })
+}
+
 pub fn rows_from_endpoint_snapshots(
     endpoints: &[EndpointUsageSnapshot],
     show_hidden: bool,
+    watchlist_filter: WatchlistFilter,
+    flow_filter: FlowFilter,
     sort_mode: SortMode,
 ) -> Vec<TrafficRow> {
     let raw_rows = endpoints
         .iter()
         .filter(|row| show_hidden || row.endpoint.kind == EndpointKind::Domain)
+        .filter(|row| flow_filter_matches(row, flow_filter))
+        .filter(|row| {
+            watchlist_filter_matches(row_label_for_flow(row, flow_filter), watchlist_filter)
+        })
         .map(|row| TrafficRow {
             endpoint: row.endpoint.clone(),
             display_name: endpoint_display_name(&row.endpoint),
@@ -544,10 +760,47 @@ pub fn rows_from_endpoint_snapshots(
             download_rate: row.download_rate,
             upload_rate: row.upload_rate,
             last_seen: UNIX_EPOCH + Duration::from_secs(row.last_seen),
+            watchlist_label: row_label_for_flow(row, flow_filter),
+            watchlist_label_in: row.watchlist_label_in,
+            watchlist_label_out: row.watchlist_label_out,
         })
         .collect::<Vec<_>>();
 
     group_rows(raw_rows, sort_mode)
+}
+
+fn row_label_for_flow(
+    row: &EndpointUsageSnapshot,
+    flow_filter: FlowFilter,
+) -> Option<MatchedLabel> {
+    match flow_filter {
+        FlowFilter::In => row.watchlist_label_in,
+        FlowFilter::Out => row.watchlist_label_out,
+        FlowFilter::All | FlowFilter::InOut => row.watchlist_label,
+    }
+}
+
+fn flow_filter_matches(row: &EndpointUsageSnapshot, flow_filter: FlowFilter) -> bool {
+    match flow_filter {
+        FlowFilter::All => true,
+        FlowFilter::In => row.download_total > 0,
+        FlowFilter::Out => row.upload_total > 0,
+        FlowFilter::InOut => row.download_total > 0 && row.upload_total > 0,
+    }
+}
+
+fn watchlist_filter_matches(
+    label: Option<MatchedLabel>,
+    watchlist_filter: WatchlistFilter,
+) -> bool {
+    match watchlist_filter {
+        WatchlistFilter::Default => label.is_none_or(|label| label.label != Label::Ignored),
+        WatchlistFilter::All => true,
+        WatchlistFilter::Watched => label.is_some_and(|label| label.label == Label::Watched),
+        WatchlistFilter::Trusted => label.is_some_and(|label| label.label == Label::Trusted),
+        WatchlistFilter::Ignored => label.is_some_and(|label| label.label == Label::Ignored),
+        WatchlistFilter::Unlabeled => label.is_none(),
+    }
 }
 
 fn compare_rows(a: &TrafficRow, b: &TrafficRow, sort_mode: SortMode) -> Ordering {
@@ -614,6 +867,15 @@ fn merge_child_rows(rows: Vec<TrafficRow>) -> Vec<TrafficRow> {
         existing.download_rate += row.download_rate;
         existing.upload_rate += row.upload_rate;
         existing.last_seen = existing.last_seen.max(row.last_seen);
+        if existing.watchlist_label.is_none() {
+            existing.watchlist_label = row.watchlist_label;
+        }
+        if existing.watchlist_label_in.is_none() {
+            existing.watchlist_label_in = row.watchlist_label_in;
+        }
+        if existing.watchlist_label_out.is_none() {
+            existing.watchlist_label_out = row.watchlist_label_out;
+        }
     }
 
     merged.into_values().collect()
@@ -844,6 +1106,9 @@ fn group_summary(group: &GroupKey, children: &[TrafficRow]) -> TrafficRow {
     let mut upload_total = 0;
     let mut download_rate = 0.0;
     let mut upload_rate = 0.0;
+    let mut watchlist_label = children[0].watchlist_label;
+    let mut watchlist_label_in = children[0].watchlist_label_in;
+    let mut watchlist_label_out = children[0].watchlist_label_out;
 
     for child in children {
         download_total += child.download_total;
@@ -852,6 +1117,15 @@ fn group_summary(group: &GroupKey, children: &[TrafficRow]) -> TrafficRow {
         upload_rate += child.upload_rate;
         first_seen = first_seen.min(child.last_seen);
         last_seen = last_seen.max(child.last_seen);
+        if watchlist_label != child.watchlist_label {
+            watchlist_label = None;
+        }
+        if watchlist_label_in != child.watchlist_label_in {
+            watchlist_label_in = None;
+        }
+        if watchlist_label_out != child.watchlist_label_out {
+            watchlist_label_out = None;
+        }
     }
 
     TrafficRow {
@@ -873,6 +1147,9 @@ fn group_summary(group: &GroupKey, children: &[TrafficRow]) -> TrafficRow {
         } else {
             last_seen
         },
+        watchlist_label,
+        watchlist_label_in,
+        watchlist_label_out,
     }
 }
 
@@ -995,7 +1272,29 @@ mod tests {
     use super::*;
     use crate::attribution::{AttributionSource, EndpointKind};
     use crate::packet::{IpProtocol, Packet, TrafficDirection};
+    use crate::watchlist::{Label, Rule, RuleTarget, WatchlistEngine};
+    use std::num::NonZeroU32;
+    use std::sync::Arc;
     use std::time::{Duration, UNIX_EPOCH};
+
+    fn watchlist_rule(id: u32, target: RuleTarget, label: Label) -> Rule {
+        Rule {
+            id: NonZeroU32::new(id).unwrap(),
+            target,
+            label,
+            protocol: None,
+            direction: None,
+            created_at: UNIX_EPOCH,
+        }
+    }
+
+    fn matched_label(id: u32, label: Label) -> MatchedLabel {
+        MatchedLabel {
+            rule_id: NonZeroU32::new(id).unwrap(),
+            label,
+            specificity: 9_999,
+        }
+    }
 
     #[test]
     fn restore_hydrates_totals_without_reflushing() {
@@ -1020,6 +1319,367 @@ mod tests {
         assert_eq!(rows[0].download_total, 100);
         assert_eq!(rows[0].upload_total, 20);
         assert!(app.snapshots().is_empty());
+    }
+
+    #[test]
+    fn restore_caches_watchlist_label_on_rows_and_snapshots() {
+        let endpoint = Endpoint {
+            kind: EndpointKind::Domain,
+            name: "api.example.com".to_string(),
+            source: AttributionSource::TlsSni,
+            protocol: IpProtocol::Tcp,
+        };
+        let engine = WatchlistEngine::from_rules([watchlist_rule(
+            7,
+            RuleTarget::DomainSuffix("example.com".to_string()),
+            Label::Watched,
+        )]);
+        let mut app = App::with_watchlist(false, Arc::new(engine));
+
+        app.restore(vec![TrafficSnapshot {
+            endpoint: endpoint.clone(),
+            download_delta: 100,
+            upload_delta: 20,
+            first_seen: UNIX_EPOCH + Duration::from_secs(60),
+            last_seen: UNIX_EPOCH + Duration::from_secs(120),
+        }]);
+
+        let rows = app.rows(Instant::now());
+        let child = rows.iter().find(|row| !row.is_group).unwrap();
+        assert_eq!(child.watchlist_label.unwrap().label, Label::Watched);
+
+        let snapshot = app.live_snapshot(Instant::now(), CaptureStatus::NoInterface);
+        let endpoint_snapshot = snapshot
+            .endpoints
+            .iter()
+            .find(|row| row.endpoint == endpoint)
+            .unwrap();
+        assert_eq!(
+            endpoint_snapshot.watchlist_label.unwrap().label,
+            Label::Watched
+        );
+        assert_eq!(snapshot.watchlist_rules.len(), 1);
+        assert_eq!(snapshot.watchlist_rules[0].id.get(), 7);
+        assert_eq!(snapshot.watchlist_rules[0].target_kind, "domain_suffix");
+        assert_eq!(snapshot.watchlist_rules[0].target_value, "example.com");
+    }
+
+    #[test]
+    fn replacing_watchlist_engine_recomputes_cached_counter_labels() {
+        let endpoint = Endpoint {
+            kind: EndpointKind::Domain,
+            name: "api.example.com".to_string(),
+            source: AttributionSource::TlsSni,
+            protocol: IpProtocol::Tcp,
+        };
+        let mut app = App::new(false);
+        app.restore(vec![TrafficSnapshot {
+            endpoint: endpoint.clone(),
+            download_delta: 100,
+            upload_delta: 20,
+            first_seen: UNIX_EPOCH + Duration::from_secs(60),
+            last_seen: UNIX_EPOCH + Duration::from_secs(120),
+        }]);
+        assert!(
+            app.rows(Instant::now())
+                .iter()
+                .all(|row| row.watchlist_label.is_none())
+        );
+
+        let engine = WatchlistEngine::from_rules([watchlist_rule(
+            11,
+            RuleTarget::ExactDomain("api.example.com".to_string()),
+            Label::Trusted,
+        )]);
+        app.replace_watchlist(Arc::new(engine));
+
+        let rows = app.rows(Instant::now());
+        let child = rows.iter().find(|row| !row.is_group).unwrap();
+        assert_eq!(child.endpoint, endpoint);
+        assert_eq!(child.watchlist_label.unwrap().label, Label::Trusted);
+
+        app.replace_watchlist(Arc::new(WatchlistEngine::default()));
+        assert!(
+            app.rows(Instant::now())
+                .iter()
+                .all(|row| row.watchlist_label.is_none())
+        );
+    }
+
+    #[test]
+    fn migrated_counter_reuses_source_watchlist_label_when_destination_has_none() {
+        let from = Endpoint {
+            kind: EndpointKind::Ip,
+            name: "93.184.216.34:443".to_string(),
+            source: AttributionSource::RawIp,
+            protocol: IpProtocol::Tcp,
+        };
+        let to = Endpoint {
+            kind: EndpointKind::Domain,
+            name: "example.com".to_string(),
+            source: AttributionSource::TlsSni,
+            protocol: IpProtocol::Tcp,
+        };
+        let engine = WatchlistEngine::from_rules([watchlist_rule(
+            9,
+            RuleTarget::ExactIp("93.184.216.34".parse().unwrap()),
+            Label::Watched,
+        )]);
+        let mut app = App::with_watchlist(true, Arc::new(engine));
+
+        app.restore(vec![TrafficSnapshot {
+            endpoint: from.clone(),
+            download_delta: 100,
+            upload_delta: 20,
+            first_seen: UNIX_EPOCH + Duration::from_secs(60),
+            last_seen: UNIX_EPOCH + Duration::from_secs(120),
+        }]);
+        app.migrate_endpoint(&from, &to);
+
+        let rows = app.rows(Instant::now());
+        let child = rows.iter().find(|row| !row.is_group).unwrap();
+        assert_eq!(child.endpoint, to);
+        assert_eq!(child.watchlist_label.unwrap().label, Label::Watched);
+    }
+
+    #[test]
+    fn live_snapshot_deserializes_without_watchlist_label_field() {
+        let json = r#"{
+            "capture_status": "NoInterface",
+            "generated_at": 60,
+            "endpoints": [{
+                "endpoint": {
+                    "kind": "Domain",
+                    "name": "example.com",
+                    "source": "TlsSni",
+                    "protocol": "Tcp"
+                },
+                "download_total": 100,
+                "upload_total": 20,
+                "download_rate": 0.0,
+                "upload_rate": 0.0,
+                "last_seen": 120
+            }],
+            "metadata_events": []
+        }"#;
+
+        let snapshot = serde_json::from_str::<LiveSnapshot>(json).unwrap();
+        assert_eq!(snapshot.endpoints[0].watchlist_label, None);
+        assert!(!snapshot.watchlist_editing);
+        assert!(snapshot.watchlist_rules.is_empty());
+    }
+
+    #[test]
+    fn watchlist_default_filter_hides_ignored_rows() {
+        let endpoints = vec![
+            EndpointUsageSnapshot {
+                endpoint: Endpoint {
+                    kind: EndpointKind::Domain,
+                    name: "api.example.com".to_string(),
+                    source: AttributionSource::TlsSni,
+                    protocol: IpProtocol::Tcp,
+                },
+                download_total: 100,
+                upload_total: 20,
+                download_rate: 0.0,
+                upload_rate: 0.0,
+                last_seen: 120,
+                watchlist_label: Some(matched_label(1, Label::Watched)),
+                watchlist_label_in: Some(matched_label(1, Label::Watched)),
+                watchlist_label_out: Some(matched_label(1, Label::Watched)),
+            },
+            EndpointUsageSnapshot {
+                endpoint: Endpoint {
+                    kind: EndpointKind::Domain,
+                    name: "ads.example.com".to_string(),
+                    source: AttributionSource::TlsSni,
+                    protocol: IpProtocol::Tcp,
+                },
+                download_total: 300,
+                upload_total: 40,
+                download_rate: 0.0,
+                upload_rate: 0.0,
+                last_seen: 120,
+                watchlist_label: Some(matched_label(2, Label::Ignored)),
+                watchlist_label_in: Some(matched_label(2, Label::Ignored)),
+                watchlist_label_out: Some(matched_label(2, Label::Ignored)),
+            },
+        ];
+
+        let rows = rows_from_endpoint_snapshots(
+            &endpoints,
+            false,
+            WatchlistFilter::Default,
+            FlowFilter::All,
+            SortMode::Name,
+        );
+
+        assert!(rows.iter().any(|row| row.display_name == "api.example.com"));
+        assert!(!rows.iter().any(|row| row.display_name == "ads.example.com"));
+    }
+
+    #[test]
+    fn watchlist_filter_selects_specific_labels() {
+        let endpoints = vec![
+            EndpointUsageSnapshot {
+                endpoint: Endpoint {
+                    kind: EndpointKind::Domain,
+                    name: "watched.example.com".to_string(),
+                    source: AttributionSource::TlsSni,
+                    protocol: IpProtocol::Tcp,
+                },
+                download_total: 100,
+                upload_total: 20,
+                download_rate: 0.0,
+                upload_rate: 0.0,
+                last_seen: 120,
+                watchlist_label: Some(matched_label(1, Label::Watched)),
+                watchlist_label_in: Some(matched_label(1, Label::Watched)),
+                watchlist_label_out: Some(matched_label(1, Label::Watched)),
+            },
+            EndpointUsageSnapshot {
+                endpoint: Endpoint {
+                    kind: EndpointKind::Domain,
+                    name: "trusted.example.com".to_string(),
+                    source: AttributionSource::TlsSni,
+                    protocol: IpProtocol::Tcp,
+                },
+                download_total: 300,
+                upload_total: 40,
+                download_rate: 0.0,
+                upload_rate: 0.0,
+                last_seen: 120,
+                watchlist_label: Some(matched_label(2, Label::Trusted)),
+                watchlist_label_in: Some(matched_label(2, Label::Trusted)),
+                watchlist_label_out: Some(matched_label(2, Label::Trusted)),
+            },
+            EndpointUsageSnapshot {
+                endpoint: Endpoint {
+                    kind: EndpointKind::Domain,
+                    name: "plain.example.com".to_string(),
+                    source: AttributionSource::TlsSni,
+                    protocol: IpProtocol::Tcp,
+                },
+                download_total: 500,
+                upload_total: 60,
+                download_rate: 0.0,
+                upload_rate: 0.0,
+                last_seen: 120,
+                watchlist_label: None,
+                watchlist_label_in: None,
+                watchlist_label_out: None,
+            },
+        ];
+
+        let watched = rows_from_endpoint_snapshots(
+            &endpoints,
+            false,
+            WatchlistFilter::Watched,
+            FlowFilter::All,
+            SortMode::Name,
+        );
+        let unlabeled = rows_from_endpoint_snapshots(
+            &endpoints,
+            false,
+            WatchlistFilter::Unlabeled,
+            FlowFilter::All,
+            SortMode::Name,
+        );
+
+        assert!(
+            watched
+                .iter()
+                .any(|row| row.display_name == "watched.example.com")
+        );
+        assert!(
+            !watched
+                .iter()
+                .any(|row| row.display_name == "trusted.example.com")
+        );
+        assert!(
+            unlabeled
+                .iter()
+                .any(|row| row.display_name == "plain.example.com")
+        );
+        assert!(
+            !unlabeled
+                .iter()
+                .any(|row| row.display_name == "watched.example.com")
+        );
+    }
+
+    #[test]
+    fn flow_filter_selects_rows_by_directional_totals() {
+        let endpoint = |name: &str, download_total, upload_total| EndpointUsageSnapshot {
+            endpoint: Endpoint {
+                kind: EndpointKind::Domain,
+                name: name.to_string(),
+                source: AttributionSource::TlsSni,
+                protocol: IpProtocol::Tcp,
+            },
+            download_total,
+            upload_total,
+            download_rate: 0.0,
+            upload_rate: 0.0,
+            last_seen: 120,
+            watchlist_label: None,
+            watchlist_label_in: None,
+            watchlist_label_out: None,
+        };
+        let endpoints = vec![
+            endpoint("download.example.com", 100, 0),
+            endpoint("upload.example.com", 0, 100),
+            endpoint("both.example.com", 100, 100),
+        ];
+
+        let inbound = rows_from_endpoint_snapshots(
+            &endpoints,
+            false,
+            WatchlistFilter::All,
+            FlowFilter::In,
+            SortMode::Name,
+        );
+        let outbound = rows_from_endpoint_snapshots(
+            &endpoints,
+            false,
+            WatchlistFilter::All,
+            FlowFilter::Out,
+            SortMode::Name,
+        );
+        let bidirectional = rows_from_endpoint_snapshots(
+            &endpoints,
+            false,
+            WatchlistFilter::All,
+            FlowFilter::InOut,
+            SortMode::Name,
+        );
+
+        assert!(
+            inbound
+                .iter()
+                .any(|row| row.display_name == "download.example.com")
+        );
+        assert!(
+            !inbound
+                .iter()
+                .any(|row| row.display_name == "upload.example.com")
+        );
+        assert!(
+            outbound
+                .iter()
+                .any(|row| row.display_name == "upload.example.com")
+        );
+        assert!(
+            !outbound
+                .iter()
+                .any(|row| row.display_name == "download.example.com")
+        );
+        assert!(
+            bidirectional
+                .iter()
+                .any(|row| row.display_name == "both.example.com")
+        );
+        assert_eq!(bidirectional.iter().filter(|row| !row.is_group).count(), 1);
     }
 
     #[test]
@@ -1321,6 +1981,10 @@ mod tests {
             .iter()
             .filter(|row| row.is_group && row.display_name == "spotify.com")
             .count();
+        let group = rows
+            .iter()
+            .find(|row| row.is_group && row.display_name == "spotify.com")
+            .unwrap();
         let child_sources = rows
             .iter()
             .filter(|row| {
@@ -1330,6 +1994,8 @@ mod tests {
             .collect::<std::collections::HashSet<_>>();
 
         assert_eq!(group_count, 1);
+        assert_eq!(group.download_total, 400);
+        assert_eq!(group.upload_total, 30);
         assert!(child_sources.contains(&AttributionSource::TlsSni));
         assert!(child_sources.contains(&AttributionSource::DnsCache));
     }

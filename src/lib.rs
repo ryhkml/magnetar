@@ -8,3 +8,4 @@ pub mod ipc;
 pub mod packet;
 pub mod storage;
 pub mod ui;
+pub mod watchlist;
