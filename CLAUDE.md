@@ -37,6 +37,31 @@ cargo clippy --all-targets -- -D warnings   # Run Clippy for all targets and fai
 
 Follow `rustfmt` and Rust idioms. Use `snake_case` for modules, functions, and locals; `UpperCamelCase` for types and enum variants; and `SCREAMING_SNAKE_CASE` for constants. Prefer stdlib-first implementations and only add dependencies when they materially improve correctness, maintainability, or performance. Keep changes surgical and preserve existing module boundaries.
 
+## Toolchain — Stable Rust Only
+
+Magnetar must compile on stable `rustc`. Never introduce code that requires `#![feature(...)]`, `cargo +nightly`, or any unstable language / library feature. `Cargo.toml` uses `edition = "2024"` and does not pin a `rust-version`; if a change relies on a recent stable feature, declare the minimum there.
+
+Common pitfalls:
+
+- **`if let` guards in match arms** (feature gate `if_let_guard`) — nightly-only on `rustc < 1.94`. Rewrite as a plain match guard with a nested `if let` inside the arm body:
+  ```rust
+  // BAD — fails on stable rustc < 1.94 with E0658
+  match key {
+      KeyCode::Char(c) if cond && let Some(x) = find(c) => { … }
+  }
+
+  // GOOD — works on every supported rustc
+  match key {
+      KeyCode::Char(c) if cond => {
+          if let Some(x) = find(c) { … }
+      }
+  }
+  ```
+- `let_chains` in `if`/`while` (`&& let Some(_) = …`) **is** stable as of Rust 1.88 — OK to use.
+- Custom `#![feature(...)]` attributes — never.
+
+Verify with `cargo build` (not `cargo +nightly build`) before handoff.
+
 ## Engineering Principles
 
 - **DRY**: Reuse helpers in `src/dns.rs` and `src/format.rs` instead of reimplementing parsing or display logic. If the same byte walk appears in `packet.rs` and `attribution.rs`, extract a shared helper rather than copy-paste.
