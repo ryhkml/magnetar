@@ -580,6 +580,8 @@ struct WatchlistReportRow {
 
 struct ReportSummary {
     period: String,
+    attributed_download: u64,
+    attributed_upload: u64,
     total_download: u64,
     total_upload: u64,
     average_daily_download: u64,
@@ -591,12 +593,16 @@ struct ReportSummary {
 
 impl ReportSummary {
     fn from_rows(month: &str, domains: &[ReportRow], ips: &[ReportRow]) -> rusqlite::Result<Self> {
-        let total_download = sum_download(domains) + sum_download(ips);
-        let total_upload = sum_upload(domains) + sum_upload(ips);
+        let attributed_download = sum_download(domains);
+        let attributed_upload = sum_upload(domains);
+        let total_download = attributed_download + sum_download(ips);
+        let total_upload = attributed_upload + sum_upload(ips);
         let days = days_in_month(month)?;
 
         Ok(Self {
             period: report_period(month, days),
+            attributed_download,
+            attributed_upload,
             total_download,
             total_upload,
             average_daily_download: total_download / u64::from(days),
@@ -624,14 +630,36 @@ fn push_summary_table(markdown: &mut String, summary: &ReportSummary) {
         "| Report Period | {} |\n",
         escape_markdown_table_cell(&summary.period)
     ));
-    markdown.push_str(&format!(
-        "| Total Downloaded | {} |\n",
-        format_bytes(summary.total_download)
-    ));
-    markdown.push_str(&format!(
-        "| Total Uploaded | {} |\n",
-        format_bytes(summary.total_upload)
-    ));
+    if summary.total_download > summary.attributed_download {
+        markdown.push_str(&format!(
+            "| Total Downloaded (Attributed) | {} |\n",
+            format_bytes(summary.attributed_download)
+        ));
+        markdown.push_str(&format!(
+            "| Total Downloaded (incl. IP Fallback) | {} |\n",
+            format_bytes(summary.total_download)
+        ));
+    } else {
+        markdown.push_str(&format!(
+            "| Total Downloaded | {} |\n",
+            format_bytes(summary.total_download)
+        ));
+    }
+    if summary.total_upload > summary.attributed_upload {
+        markdown.push_str(&format!(
+            "| Total Uploaded (Attributed) | {} |\n",
+            format_bytes(summary.attributed_upload)
+        ));
+        markdown.push_str(&format!(
+            "| Total Uploaded (incl. IP Fallback) | {} |\n",
+            format_bytes(summary.total_upload)
+        ));
+    } else {
+        markdown.push_str(&format!(
+            "| Total Uploaded | {} |\n",
+            format_bytes(summary.total_upload)
+        ));
+    }
     markdown.push_str(&format!(
         "| Total Traffic | {} |\n",
         format_bytes(summary.total())
@@ -1321,6 +1349,37 @@ mod tests {
 
         assert!(markdown.contains("| 1 | 192.0.2.1:443 | 90 B | 90.0% | raw_ip |"));
         assert!(markdown.contains("| 2 | example.com | 10 B | 10.0% | tls_sni |"));
+    }
+
+    #[test]
+    fn monthly_summary_splits_totals_when_ip_fallback_present() {
+        let storage = Storage {
+            conn: Connection::open_in_memory().unwrap(),
+            reports_dir: temp_reports_dir("summary-split"),
+        };
+        storage.migrate().unwrap();
+        storage
+            .conn
+            .execute(
+                "INSERT INTO traffic_buckets (
+                    bucket_start, endpoint_kind, endpoint, attribution_source, protocol,
+                    download_bytes, upload_bytes, first_seen, last_seen
+                ) VALUES
+                    (?1, 'domain', 'example.com', 'tls_sni', 'tcp', 100000, 50000, ?1, ?1),
+                    (?1, 'ip',     '192.0.2.1:443', 'raw_ip', 'tcp', 25000, 10000, ?1, ?1)",
+                params![1_704_067_200i64],
+            )
+            .unwrap();
+
+        let generated = storage.generate_monthly_reports().unwrap();
+        let report = fs::read_to_string(&generated[0]).unwrap();
+
+        assert!(report.contains("| Total Downloaded (Attributed) | 100.0 KB |"));
+        assert!(report.contains("| Total Downloaded (incl. IP Fallback) | 125.0 KB |"));
+        assert!(report.contains("| Total Uploaded (Attributed) | 50.0 KB |"));
+        assert!(report.contains("| Total Uploaded (incl. IP Fallback) | 60.0 KB |"));
+        assert!(!report.contains("| Total Downloaded |"));
+        assert!(!report.contains("| Total Uploaded |"));
     }
 
     #[test]

@@ -44,6 +44,7 @@ Magnetar must compile on stable `rustc`. Never introduce code that requires `#![
 Common pitfalls:
 
 - **`if let` guards in match arms** (feature gate `if_let_guard`) — nightly-only on `rustc < 1.94`. Rewrite as a plain match guard with a nested `if let` inside the arm body:
+
   ```rust
   // BAD — fails on stable rustc < 1.94 with E0658
   match key {
@@ -57,6 +58,7 @@ Common pitfalls:
       }
   }
   ```
+
 - `let_chains` in `if`/`while` (`&& let Some(_) = …`) **is** stable as of Rust 1.88 — OK to use.
 - Custom `#![feature(...)]` attributes — never.
 
