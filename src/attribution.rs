@@ -1,7 +1,7 @@
 use crate::packet::{ConnectionKey, IpProtocol, Packet, TrafficDirection};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 pub use crate::dns::parse_response as parse_dns_response;
@@ -110,7 +110,7 @@ impl Attributor {
         let connection_key = packet.connection_key();
 
         if let Some(host) = parse_http_host(packet.payload) {
-            let endpoint = domain_endpoint(host, AttributionSource::HttpHost, packet.protocol);
+            let endpoint = attributed_endpoint(host, AttributionSource::HttpHost, packet);
             if let Some(key) = connection_key {
                 self.remember_connection(key, endpoint.clone(), now);
             }
@@ -118,7 +118,7 @@ impl Attributor {
         }
 
         if let Some(sni) = parse_tls_sni(packet.payload) {
-            let endpoint = domain_endpoint(sni, AttributionSource::TlsSni, packet.protocol);
+            let endpoint = attributed_endpoint(sni, AttributionSource::TlsSni, packet);
             if let Some(key) = connection_key {
                 self.remember_connection(key, endpoint.clone(), now);
             }
@@ -186,10 +186,10 @@ impl Attributor {
             .extend_from_slice(&packet.payload[..packet.payload.len().min(remaining)]);
 
         let endpoint = parse_http_host(&entry.payload)
-            .map(|host| domain_endpoint(host, AttributionSource::HttpHost, packet.protocol))
+            .map(|host| attributed_endpoint(host, AttributionSource::HttpHost, packet))
             .or_else(|| {
                 parse_tls_sni(&entry.payload)
-                    .map(|sni| domain_endpoint(sni, AttributionSource::TlsSni, packet.protocol))
+                    .map(|sni| attributed_endpoint(sni, AttributionSource::TlsSni, packet))
             });
 
         if let Some(endpoint) = endpoint {
@@ -317,6 +317,21 @@ fn domain_endpoint(name: String, source: AttributionSource, protocol: IpProtocol
         source,
         protocol,
     }
+}
+
+fn attributed_endpoint(host: String, source: AttributionSource, packet: &Packet<'_>) -> Endpoint {
+    if let Ok(addr) = host.parse::<IpAddr>() {
+        let (_, port) = packet.remote_socket();
+        return Endpoint {
+            kind: EndpointKind::Ip,
+            name: port
+                .map(|port| SocketAddr::new(addr, port).to_string())
+                .unwrap_or_else(|| addr.to_string()),
+            source,
+            protocol: packet.protocol,
+        };
+    }
+    domain_endpoint(host, source, packet.protocol)
 }
 
 fn dns_traffic_endpoint(packet: &Packet<'_>) -> Option<Endpoint> {
@@ -480,6 +495,11 @@ fn normalize_hostname(value: &str) -> Option<String> {
         }
     }
 
+    if value.bytes().all(|b| b.is_ascii_digit() || b == b'.') && value.parse::<Ipv4Addr>().is_err()
+    {
+        return None;
+    }
+
     Some(value.to_ascii_lowercase())
 }
 
@@ -507,6 +527,55 @@ mod tests {
         let payload = b"GET / HTTP/1.1\r\nHost: Example.COM\r\nUser-Agent: test\r\n\r\n";
 
         assert_eq!(parse_http_host(payload).as_deref(), Some("example.com"));
+    }
+
+    #[test]
+    fn rejects_numeric_host_header_that_is_not_valid_ipv4() {
+        let payload = b"GET / HTTP/1.1\r\nHost: 192.168.19\r\nUser-Agent: test\r\n\r\n";
+
+        assert_eq!(parse_http_host(payload), None);
+    }
+
+    #[test]
+    fn attributes_ipv4_http_host_as_ip_endpoint_with_packet_port() {
+        let payload = b"GET / HTTP/1.1\r\nHost: 192.168.19.117\r\nUser-Agent: t\r\n\r\n";
+        let packet = Packet {
+            protocol: IpProtocol::Tcp,
+            source: IpAddr::from([192, 168, 1, 10]),
+            destination: IpAddr::from([192, 168, 19, 117]),
+            source_port: Some(49152),
+            destination_port: Some(8080),
+            direction: TrafficDirection::Upload,
+            byte_len: payload.len() as u64,
+            payload,
+        };
+
+        let endpoint = Attributor::default().attribute(&packet, Instant::now());
+
+        assert_eq!(endpoint.kind, EndpointKind::Ip);
+        assert_eq!(endpoint.name, "192.168.19.117:8080");
+        assert_eq!(endpoint.source, AttributionSource::HttpHost);
+    }
+
+    #[test]
+    fn invalid_ipv4_host_falls_back_to_raw_ip_attribution() {
+        let payload = b"GET / HTTP/1.1\r\nHost: 192.168.19\r\nUser-Agent: t\r\n\r\n";
+        let packet = Packet {
+            protocol: IpProtocol::Tcp,
+            source: IpAddr::from([192, 168, 1, 10]),
+            destination: IpAddr::from([10, 0, 0, 5]),
+            source_port: Some(49152),
+            destination_port: Some(8080),
+            direction: TrafficDirection::Upload,
+            byte_len: payload.len() as u64,
+            payload,
+        };
+
+        let endpoint = Attributor::default().attribute(&packet, Instant::now());
+
+        assert_eq!(endpoint.kind, EndpointKind::Ip);
+        assert_eq!(endpoint.name, "10.0.0.5:8080");
+        assert_eq!(endpoint.source, AttributionSource::RawIp);
     }
 
     #[test]
