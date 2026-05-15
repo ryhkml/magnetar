@@ -16,7 +16,7 @@ Magnetar is a Linux TUI for tracing realtime network usage by domain, IP, and DN
 - `src/cli.rs` and `src/format.rs`: CLI parsing and display formatting helpers.
 - `scripts/install.sh`: build, install, daemon setup, and reset flow.
 - `scripts/uninstall.sh`: removes binary, daemon unit, data, user, and group (`--yes` to skip prompt).
-- `systemd/magnetar.service`: daemon unit template.
+- `packaging/systemd/magnetar.service`: daemon unit template (shared by install.sh and .deb/.rpm packaging).
 
 Tests live beside implementation in `#[cfg(test)]` modules.
 
@@ -27,7 +27,7 @@ cargo build --release                       # Build the optimized installable bi
 cargo test                                  # Run unit tests, including parser, grouping, storage, and metadata tests.
 cargo fmt --check                           # Check rustfmt formatting without modifying files.
 cargo clippy --all-targets -- -D warnings   # Run Clippy for all targets and fail on warnings.
-./scripts/install.sh                        # Build, install/update /usr/local/bin/magnetar for user-run tracing.
+./scripts/install.sh                        # Build, install/update /usr/bin/magnetar for user-run tracing.
 ./scripts/install.sh --daemon               # Build, install/update the binary, and enable/start the daemon.
 ./scripts/install.sh --daemon --reset       # Reset daemon history, reports, and SQLite data before starting fresh.
 ./scripts/uninstall.sh --yes                # Fully remove the default binary, daemon, data, user, and group.
@@ -78,7 +78,7 @@ Add focused unit tests near the changed code. Parser changes should use explicit
 
 ## Security & Configuration Tips
 
-Packet capture requires Linux capability access. Keep `/usr/local/bin/magnetar` root-owned, group-restricted, and limited to `cap_net_raw+ep`. Do not grant `cap_net_admin` unless a future backend requires it. Do not persist raw payloads; metadata previews must remain sanitized and live-only.
+Packet capture requires Linux capability access. Keep `/usr/bin/magnetar` root-owned, group-restricted, and limited to `cap_net_raw+ep`. Do not grant `cap_net_admin` unless a future backend requires it. Do not persist raw payloads; metadata previews must remain sanitized and live-only.
 
 ## Gotchas
 

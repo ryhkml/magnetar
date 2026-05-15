@@ -23,7 +23,6 @@ jobs:
             exit 1
           fi
           echo "OK: v$tag matches Cargo.toml ($crate)"
-
   build:
     name: Build ${{ matrix.target }}
     needs: verify
@@ -68,6 +67,38 @@ jobs:
       - name: Build .rpm
         if: matrix.packages
         run: cargo generate-rpm --target ${{ matrix.target }} --output dist/
+      - name: Verify .deb contents
+        if: matrix.packages
+        run: |
+          set -euo pipefail
+          deb=$(ls dist/*.deb)
+          dpkg-deb --info "$deb"
+          for path in ./usr/bin/magnetar ./usr/libexec/magnetar/setup.sh ./lib/systemd/system/magnetar.service; do
+            dpkg-deb --contents "$deb" | awk '{print $NF}' | grep -qxF "$path" \
+              || { echo "::error::$path missing from $deb"; exit 1; }
+          done
+          ctrl=$(mktemp -d)
+          dpkg-deb -e "$deb" "$ctrl"
+          for s in postinst prerm postrm; do
+            [ -f "$ctrl/$s" ] || { echo "::error::maintainer script $s missing from $deb"; exit 1; }
+          done
+          rm -rf "$ctrl"
+      - name: Verify .rpm contents
+        if: matrix.packages
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rpm
+          rpm=$(ls dist/*.rpm)
+          rpm -qpi "$rpm"
+          for path in /usr/bin/magnetar /usr/libexec/magnetar/setup.sh /usr/lib/systemd/system/magnetar.service; do
+            rpm -qpl "$rpm" | grep -qxF "$path" \
+              || { echo "::error::$path missing from $rpm"; exit 1; }
+          done
+          for s in postinstall preuninstall postuninstall; do
+            rpm -qp --scripts "$rpm" | grep -qi "^$s scriptlet" \
+              || { echo "::error::$s scriptlet missing from $rpm"; exit 1; }
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.target }}

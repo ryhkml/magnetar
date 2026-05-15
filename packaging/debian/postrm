@@ -1,0 +1,25 @@
+#!/bin/bash
+# Magnetar Debian postrm: setup.sh is gone by now, so cleanup is inline.
+# Remove user/group only on purge; remove state directory on purge too.
+
+set -e
+
+case "$1" in
+	purge)
+		if getent passwd magnetar >/dev/null; then
+			userdel magnetar || true
+		fi
+		if getent group magnetar >/dev/null; then
+			groupdel magnetar || true
+		fi
+		rm -rf /var/lib/magnetar
+		;;
+	remove | upgrade | failed-upgrade | abort-install | abort-upgrade | disappear) ;;
+	*)
+		echo "postrm called with unknown argument: $1" >&2
+		exit 1
+		;;
+esac
+
+systemctl daemon-reload || true
+exit 0

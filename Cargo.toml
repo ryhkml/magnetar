@@ -25,9 +25,37 @@ lto = "thin"
 [package.metadata.deb]
 section = "net"
 priority = "optional"
-assets = [["target/release/magnetar", "usr/bin/", "755"]]
+maintainer-scripts = "packaging/debian/"
+depends = "$auto, libcap2-bin, passwd, systemd"
+assets = [
+  [
+    "target/release/magnetar",
+    "usr/bin/magnetar",
+    "750",
+  ],
+  [
+    "scripts/lib/setup.sh",
+    "usr/libexec/magnetar/setup.sh",
+    "755",
+  ],
+  [
+    "packaging/systemd/magnetar.service",
+    "lib/systemd/system/magnetar.service",
+    "644",
+  ],
+]
 
 [package.metadata.generate-rpm]
 assets = [
-  { source = "target/release/magnetar", dest = "/usr/bin/magnetar", mode = "755" },
+  { source = "target/release/magnetar", dest = "/usr/bin/magnetar", mode = "750" },
+  { source = "scripts/lib/setup.sh", dest = "/usr/libexec/magnetar/setup.sh", mode = "755" },
+  { source = "packaging/systemd/magnetar.service", dest = "/usr/lib/systemd/system/magnetar.service", mode = "644" },
 ]
+post_install_script = "packaging/rpm/post.sh"
+pre_uninstall_script = "packaging/rpm/preun.sh"
+post_uninstall_script = "packaging/rpm/postun.sh"
+
+[package.metadata.generate-rpm.requires]
+libcap = "*"
+shadow-utils = "*"
+systemd = "*"

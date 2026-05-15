@@ -698,7 +698,7 @@ fn refresh_capture(capture: &mut CaptureManager) -> Result<(), Box<dyn std::erro
             Ok(())
         }
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-            Err(permission_help("/usr/local/bin/magnetar").into())
+            Err(permission_help("/usr/bin/magnetar").into())
         }
         Err(err) => Err(err.into()),
     }

@@ -89,13 +89,13 @@ Install or update Magnetar as a daemon for boot-time capture:
 Verify the assigned capabilities:
 
 ```bash
-getcap /usr/local/bin/magnetar
+getcap /usr/bin/magnetar
 ```
 
 Expected output:
 
 ```text
-/usr/local/bin/magnetar cap_net_raw=ep
+/usr/bin/magnetar cap_net_raw=ep
 ```
 
 If the installer added your user to the `magnetar` group, refresh the shell with `newgrp magnetar` or log out and back in.
@@ -143,7 +143,7 @@ Install and start the daemon:
 The service runs:
 
 ```text
-/usr/local/bin/magnetar --db /var/lib/magnetar/magnetar.db
+/usr/bin/magnetar --db /var/lib/magnetar/magnetar.db
 ```
 
 The unit waits for `network-online.target`, stores history under `/var/lib/magnetar/`, and exposes the viewer socket under `/run/magnetar/`.
@@ -153,7 +153,7 @@ Membership in the `magnetar` group grants read access to the live daemon snapsho
 Systemd hardening score:
 
 ```text
-systemd-analyze security --offline=yes systemd/magnetar.service
+systemd-analyze security --offline=yes packaging/systemd/magnetar.service
 Overall exposure level for magnetar.service: 1.6 OK
 ```
 

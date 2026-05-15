@@ -6,7 +6,7 @@ shopt -s inherit_errexit
 IFS=$'\n\t'
 
 readonly SCRIPT_NAME="${0##*/}"
-readonly INSTALL_PATH="/usr/local/bin/magnetar"
+readonly INSTALL_PATH="/usr/bin/magnetar"
 readonly GROUP="magnetar"
 readonly SERVICE_USER="magnetar"
 readonly UNIT_TARGET="/etc/systemd/system/magnetar.service"
@@ -105,13 +105,13 @@ stop_strays() {
 		return 0
 	fi
 
-	if pgrep -f '^/usr/local/bin/magnetar' >/dev/null 2>&1; then
+	if pgrep -f '^/usr/bin/magnetar' >/dev/null 2>&1; then
 		log "Stopping stray magnetar processes..."
-		sudo pkill -f '^/usr/local/bin/magnetar' || true
+		sudo pkill -f '^/usr/bin/magnetar' || true
 		sleep 1
-		if pgrep -f '^/usr/local/bin/magnetar' >/dev/null 2>&1; then
+		if pgrep -f '^/usr/bin/magnetar' >/dev/null 2>&1; then
 			log "Forcing stray magnetar processes (SIGKILL)..."
-			sudo pkill -KILL -f '^/usr/local/bin/magnetar' || true
+			sudo pkill -KILL -f '^/usr/bin/magnetar' || true
 		fi
 	fi
 }
@@ -229,7 +229,7 @@ verify_uninstall() {
 		fi
 	fi
 	if command -v pgrep >/dev/null 2>&1 \
-		&& pgrep -f '^/usr/local/bin/magnetar' >/dev/null 2>&1; then
+		&& pgrep -f '^/usr/bin/magnetar' >/dev/null 2>&1; then
 		residual+=("running-process:magnetar")
 	fi
 
