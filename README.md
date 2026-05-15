@@ -2,8 +2,6 @@
 
 Magnetar is a Linux terminal UI for tracing realtime internet traffic by domain, IP, and DNS. It captures live packets from the active network interface, attributes traffic to human-readable domains where possible, and persists per-minute aggregates to SQLite so you can review historical bandwidth usage per month.
 
-It is intended for developers, sysadmins, and power users who want a lightweight, self-contained alternative to heavier flow-collector stacks. The current release focuses on domain bandwidth; DNS and raw IP rows are tracked but hidden by default.
-
 ![Magnetar TUI showing realtime per-domain download and upload bandwidth in a terminal table](screenshot.png)
 
 ## Table of Contents
