@@ -2,7 +2,7 @@
 
 ## Project Structure & Module Organization
 
-Magnetar is a Linux TUI for tracing realtime network usage by domain, IP, and DNS traffic. Source code lives in `src/`; `src/main.rs` is the binary entrypoint and `src/lib.rs` exposes shared modules.
+Magnetar is a Linux TUI for tracing realtime network usage by domain, IP, and DNS traffic. Source code lives in `src/`. `src/main.rs` is a thin entrypoint that dispatches into binary-local modules; `src/lib.rs` exposes the shared library modules consumed by the binary and by tests.
 
 - `src/capture.rs`: Linux packet capture and interface tracking.
 - `src/packet.rs`: Ethernet, raw IP, IPv4/IPv6, TCP, and UDP parsing.
@@ -14,11 +14,17 @@ Magnetar is a Linux TUI for tracing realtime network usage by domain, IP, and DN
 - `src/ipc.rs`: Unix socket snapshot and watchlist edit protocol for daemon/viewer mode.
 - `src/ui.rs`: Ratatui table, selection, help, info, and metadata preview.
 - `src/cli.rs` and `src/format.rs`: CLI parsing and display formatting helpers.
+- `src/main.rs`: entry point and mode dispatch (`run_daemon` / `run_user_tui` / `run_viewer`).
+- `src/runtime.rs` _(binary-local)_: `CaptureRuntime` (capture + storage + tracker), `refresh_capture`, and tick/flush intervals.
+- `src/modes.rs` _(binary-local)_: `run_daemon`, `run_user_tui`, `run_viewer`, `ViewerState`, and common UI action handling.
+- `src/watchlist_ctl.rs` _(binary-local)_: watchlist edit ops shared by TUI/daemon/IPC and the `watchlist` CLI subcommand.
 - `scripts/install.sh`: build, install, daemon setup, and reset flow.
 - `scripts/uninstall.sh`: removes binary, daemon unit, data, user, and group (`--yes` to skip prompt).
 - `packaging/systemd/magnetar.service`: daemon unit template (shared by install.sh and .deb/.rpm packaging).
 
 Tests live beside implementation in `#[cfg(test)]` modules.
+
+**Note on binary-local modules:** `runtime.rs`, `modes.rs`, and `watchlist_ctl.rs` are declared via `mod` in `src/main.rs` only. They are intentionally not exposed in `src/lib.rs` because they orchestrate the binary; the library stays focused on reusable building blocks.
 
 ## Build, Test, and Development Commands
 
