@@ -1,4 +1,4 @@
-use crate::attribution::AttributionSource;
+use crate::attribution::{AttributionSource, Endpoint};
 use crate::capture::CaptureStatus;
 use crate::format::{format_age, format_bytes, format_rate};
 use crate::tracker::{
@@ -54,9 +54,34 @@ pub struct Ui {
     show_help: bool,
     show_info: bool,
     show_metadata: bool,
+    selected_target: Option<PreviewTarget>,
+    preview_target: Option<PreviewTarget>,
     status_message: Option<String>,
     status_message_at: Option<Instant>,
     debounce: KeyDebounce,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreviewTarget {
+    is_group: bool,
+    endpoint: Endpoint,
+    display_name: String,
+}
+
+impl PreviewTarget {
+    fn from_row(row: &TrafficRow) -> Self {
+        Self {
+            is_group: row.is_group,
+            endpoint: row.endpoint.clone(),
+            display_name: row.display_name.clone(),
+        }
+    }
+
+    fn matches(&self, row: &TrafficRow) -> bool {
+        self.is_group == row.is_group
+            && self.display_name == row.display_name
+            && self.endpoint == row.endpoint
+    }
 }
 
 pub struct TrafficView {
@@ -83,6 +108,8 @@ impl Ui {
             show_help: false,
             show_info: false,
             show_metadata: false,
+            selected_target: None,
+            preview_target: None,
             status_message: None,
             status_message_at: None,
             debounce: KeyDebounce::default(),
@@ -117,7 +144,22 @@ impl Ui {
             format_bytes(total_uploaded),
         );
         let mut scroll_offset = self.scroll_offset;
-        let mut selected_index = self.selected_index;
+        let selected_index = self.selected_index.min(total_rows.saturating_sub(1));
+        self.selected_target = rows.get(selected_index).map(PreviewTarget::from_row);
+        if self.show_metadata
+            && !self
+                .preview_target
+                .as_ref()
+                .is_some_and(|target| rows.iter().any(|row| target.matches(row)))
+        {
+            self.show_metadata = false;
+            self.preview_target = None;
+        }
+        let preview_row = self
+            .preview_target
+            .as_ref()
+            .and_then(|target| rows.iter().find(|row| target.matches(row)))
+            .cloned();
         let show_help = self.show_help;
         let show_info = self.show_info;
         let show_metadata = self.show_metadata;
@@ -127,7 +169,6 @@ impl Ui {
             let [body, footer] =
                 Layout::vertical([Constraint::Min(1), Constraint::Length(2)]).areas(frame.area());
             let visible_rows = body.height.saturating_sub(3) as usize;
-            selected_index = selected_index.min(total_rows.saturating_sub(1));
             if selected_index < scroll_offset {
                 scroll_offset = selected_index;
             } else if visible_rows > 0 && selected_index >= scroll_offset + visible_rows {
@@ -218,7 +259,7 @@ impl Ui {
 
             if show_metadata {
                 let area = centered_rect(92, 22, frame.area());
-                let metadata = Paragraph::new(metadata_text(view, selected_index)).block(
+                let metadata = Paragraph::new(metadata_text(view, preview_row.as_ref())).block(
                     Block::new()
                         .title(" Payload Metadata ")
                         .borders(Borders::ALL),
@@ -358,8 +399,8 @@ ReverseDns  Reserved source for future reverse DNS attribution
 i/Esc       Close info"
 }
 
-fn metadata_text(view: &TrafficView, selected_index: usize) -> String {
-    let Some(row) = view.rows.get(selected_index) else {
+fn metadata_text(view: &TrafficView, row: Option<&TrafficRow>) -> String {
+    let Some(row) = row else {
         return "No row selected.\nEsc       Close preview".to_string();
     };
 
@@ -460,6 +501,7 @@ impl Ui {
         self.scroll_offset = 0;
         self.selected_index = 0;
         self.show_metadata = false;
+        self.preview_target = None;
     }
 
     pub fn toggle_help(&mut self) {
@@ -467,6 +509,7 @@ impl Ui {
         if self.show_help {
             self.show_info = false;
             self.show_metadata = false;
+            self.preview_target = None;
         }
     }
 
@@ -475,15 +518,24 @@ impl Ui {
         if self.show_info {
             self.show_help = false;
             self.show_metadata = false;
+            self.preview_target = None;
         }
     }
 
     pub fn toggle_metadata(&mut self) {
-        self.show_metadata = !self.show_metadata;
         if self.show_metadata {
-            self.show_help = false;
-            self.show_info = false;
+            self.show_metadata = false;
+            self.preview_target = None;
+            return;
         }
+        let Some(target) = self.selected_target.clone() else {
+            self.set_status_message("Nothing to preview");
+            return;
+        };
+        self.show_metadata = true;
+        self.show_help = false;
+        self.show_info = false;
+        self.preview_target = Some(target);
     }
 
     pub fn selected_index(&self) -> usize {
@@ -823,7 +875,7 @@ mod tests {
             flow_filter: FlowFilter::All,
         };
 
-        let text = metadata_text(&view, 0);
+        let text = metadata_text(&view, view.rows.first());
 
         assert!(text.contains("Watchlist: watched (rule #7)"));
     }
@@ -867,7 +919,7 @@ mod tests {
             flow_filter: FlowFilter::All,
         };
 
-        let text = metadata_text(&view, 0);
+        let text = metadata_text(&view, view.rows.first());
 
         assert!(text.contains("Watchlist: trusted (rule #7, exact_domain:api.example.com, tcp)"));
     }
