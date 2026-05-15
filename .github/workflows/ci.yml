@@ -2,7 +2,17 @@ name: CI
 on:
   push:
     branches: ['**']
+    paths:
+      - '**/*.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/ci.yml'
   pull_request:
+    paths:
+      - '**/*.rs'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.github/workflows/ci.yml'
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
