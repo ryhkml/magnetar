@@ -1,7 +1,7 @@
-use crate::app::{TrafficSnapshot, canonical_domain_group, ip_child_name, ip_group_name};
 use crate::attribution::{AttributionSource, EndpointKind};
 use crate::format::format_bytes;
 use crate::packet::IpProtocol;
+use crate::tracker::{TrafficSnapshot, canonical_domain_group, ip_child_name, ip_group_name};
 use crate::watchlist::{
     Label, Rule, RuleDirection, RuleTarget, WatchlistEngine, parse_protocol_storage,
     protocol_storage_key,
@@ -1219,8 +1219,8 @@ fn table_has_column(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::TrafficSnapshot;
     use crate::attribution::{Endpoint, EndpointKind};
+    use crate::tracker::TrafficSnapshot;
 
     #[test]
     fn flush_upserts_bucket_rows() {

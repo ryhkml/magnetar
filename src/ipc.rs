@@ -1,6 +1,6 @@
-use crate::app::{LiveSnapshot, WatchlistFilter, rows_from_endpoint_snapshots};
 use crate::capture::CaptureStatus;
 use crate::packet::IpProtocol;
+use crate::tracker::{LiveSnapshot, WatchlistFilter, rows_from_endpoint_snapshots};
 use crate::ui::TrafficView;
 use crate::watchlist::{Label, RuleDirection, RuleTarget};
 use serde::{Deserialize, Serialize};
@@ -136,8 +136,8 @@ pub fn snapshot_to_view(
     snapshot: &LiveSnapshot,
     show_hidden: bool,
     watchlist_filter: WatchlistFilter,
-    flow_filter: crate::app::FlowFilter,
-    sort_mode: crate::app::SortMode,
+    flow_filter: crate::tracker::FlowFilter,
+    sort_mode: crate::tracker::SortMode,
 ) -> TrafficView {
     TrafficView {
         rows: rows_from_endpoint_snapshots(
@@ -161,7 +161,7 @@ pub fn unavailable_view() -> TrafficView {
         capture_status: CaptureStatus::Reconnecting,
         metadata_events: Vec::new(),
         watchlist_rules: Vec::new(),
-        flow_filter: crate::app::FlowFilter::All,
+        flow_filter: crate::tracker::FlowFilter::All,
         watchlist_filter: WatchlistFilter::Default,
     }
 }

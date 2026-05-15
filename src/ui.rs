@@ -1,7 +1,9 @@
-use crate::app::{App, FlowFilter, PayloadMetadataEvent, SortMode, TrafficRow, WatchlistFilter};
 use crate::attribution::AttributionSource;
 use crate::capture::CaptureStatus;
 use crate::format::{format_age, format_bytes, format_rate};
+use crate::tracker::{
+    FlowFilter, PayloadMetadataEvent, SortMode, Tracker, TrafficRow, WatchlistFilter,
+};
 use crate::watchlist::{Label, MatchedLabel, WatchlistRuleSnapshot};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use crossterm::execute;
@@ -87,14 +89,18 @@ impl Ui {
         })
     }
 
-    pub fn draw(&mut self, app: &mut App, capture_status: &CaptureStatus) -> io::Result<()> {
+    pub fn draw(
+        &mut self,
+        tracker: &mut Tracker,
+        capture_status: &CaptureStatus,
+    ) -> io::Result<()> {
         let view = TrafficView {
-            rows: app.rows(Instant::now()),
+            rows: tracker.rows(Instant::now()),
             capture_status: capture_status.clone(),
-            metadata_events: app.metadata_events(),
-            watchlist_rules: app.watchlist_rule_snapshots(),
-            watchlist_filter: app.watchlist_filter(),
-            flow_filter: app.flow_filter(),
+            metadata_events: tracker.metadata_events(),
+            watchlist_rules: tracker.watchlist_rule_snapshots(),
+            watchlist_filter: tracker.watchlist_filter(),
+            flow_filter: tracker.flow_filter(),
         };
         self.draw_view(&view)
     }

@@ -1,4 +1,3 @@
-pub mod app;
 pub mod attribution;
 pub mod capture;
 pub mod cli;
@@ -7,5 +6,6 @@ pub mod format;
 pub mod ipc;
 pub mod packet;
 pub mod storage;
+pub mod tracker;
 pub mod ui;
 pub mod watchlist;

@@ -1,0 +1,340 @@
+use crate::runtime::CaptureRuntime;
+use crate::watchlist_ctl::{
+    add_watchlist_label_for_selected_row, add_watchlist_label_via_ipc,
+    handle_watchlist_ipc_request, remove_watchlist_rule_for_selected_row,
+    remove_watchlist_rule_via_ipc,
+};
+use magnetar::cli::Cli;
+use magnetar::ipc::{
+    IpcRequest, IpcServer, IpcServerResponse, default_socket_path, fetch_snapshot,
+    snapshot_to_view, unavailable_view,
+};
+use magnetar::tracker::{FlowFilter, SortMode, WatchlistFilter};
+use magnetar::ui::{TrafficView, Ui, UiAction};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const INPUT_POLL_INTERVAL: Duration = Duration::from_millis(1);
+const TUI_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const LOOP_IDLE_SLEEP: Duration = Duration::from_millis(5);
+
+pub(crate) fn run_daemon(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+    let socket_path = default_socket_path();
+    eprintln!("info: binding daemon socket at {}", socket_path.display());
+    let server = IpcServer::bind(&socket_path)?;
+    let mut runtime = CaptureRuntime::new(cli.interface, cli.db_path, false)?;
+    let listener_fd = server.raw_fd();
+
+    loop {
+        runtime.run_periodics()?;
+
+        let mut pfds = [
+            libc::pollfd {
+                fd: listener_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: -1,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds: libc::nfds_t = if let Some(fd) = runtime.capture_fd() {
+            pfds[1].fd = fd;
+            2
+        } else {
+            1
+        };
+
+        let timeout_ms = runtime.next_poll_timeout_ms();
+        let ret = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
+        if ret < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err.into());
+        }
+
+        if pfds[0].revents & libc::POLLIN != 0 {
+            let mut snapshot = None;
+            server.serve_pending(|request| match request {
+                IpcRequest::Snapshot => {
+                    let snapshot = snapshot
+                        .get_or_insert_with(|| runtime.live_snapshot())
+                        .clone();
+                    IpcServerResponse::Snapshot(snapshot)
+                }
+                request => {
+                    IpcServerResponse::Edit(handle_watchlist_ipc_request(&mut runtime, request))
+                }
+            })?;
+        }
+        if nfds == 2 && pfds[1].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
+            runtime.drain_packets()?;
+        }
+    }
+}
+
+pub(crate) fn run_user_tui(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
+    let mut runtime = CaptureRuntime::new(cli.interface, cli.db_path, false)?;
+    let mut ui = Ui::enter()?;
+    let mut last_draw = Instant::now();
+
+    loop {
+        if let Some(action) = ui.poll_action(INPUT_POLL_INTERVAL)? {
+            if let Some(should_quit) = handle_common_ui_action(&mut ui, action) {
+                if should_quit {
+                    break;
+                }
+                ui.draw(&mut runtime.tracker, &runtime.capture.status())?;
+                last_draw = Instant::now();
+            } else {
+                let mut reset_scroll = false;
+                let changed = match action {
+                    UiAction::Sort(sort_mode) => {
+                        if runtime.tracker.sort_mode() == sort_mode {
+                            false
+                        } else {
+                            runtime.tracker.set_sort_mode(sort_mode);
+                            reset_scroll = true;
+                            true
+                        }
+                    }
+                    UiAction::ToggleHidden => {
+                        runtime.tracker.toggle_hidden();
+                        reset_scroll = true;
+                        true
+                    }
+                    UiAction::ToggleWatchlistFilter => {
+                        runtime.tracker.cycle_watchlist_filter();
+                        reset_scroll = true;
+                        true
+                    }
+                    UiAction::ToggleFlowFilter => {
+                        runtime.tracker.cycle_flow_filter();
+                        reset_scroll = true;
+                        true
+                    }
+                    UiAction::SetWatchlistLabel(label) => {
+                        let rows = runtime.tracker.rows(Instant::now());
+                        let direction = runtime.tracker.flow_filter().rule_direction();
+                        let message = add_watchlist_label_for_selected_row(
+                            &mut runtime,
+                            &rows,
+                            ui.selected_index(),
+                            label,
+                            direction,
+                        )
+                        .unwrap_or_else(|err| err);
+                        ui.set_status_message(message);
+                        true
+                    }
+                    UiAction::RemoveWatchlistRule => {
+                        let rows = runtime.tracker.rows(Instant::now());
+                        let message = remove_watchlist_rule_for_selected_row(
+                            &mut runtime,
+                            &rows,
+                            ui.selected_index(),
+                        )
+                        .unwrap_or_else(|err| err);
+                        ui.set_status_message(message);
+                        true
+                    }
+                    _ => unreachable!("common UI actions are handled before tracker actions"),
+                };
+                if changed {
+                    if reset_scroll {
+                        ui.reset_scroll();
+                    }
+                    ui.draw(&mut runtime.tracker, &runtime.capture.status())?;
+                    last_draw = Instant::now();
+                }
+            }
+        }
+
+        let received_packets = runtime.tick()?;
+
+        if last_draw.elapsed() >= TUI_REFRESH_INTERVAL {
+            ui.draw(&mut runtime.tracker, &runtime.capture.status())?;
+            last_draw = Instant::now();
+        }
+
+        if !received_packets {
+            std::thread::sleep(LOOP_IDLE_SLEEP);
+        }
+    }
+
+    runtime.flush()?;
+    Ok(())
+}
+
+pub(crate) fn run_viewer(socket_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    let mut state = ViewerState::new();
+    let mut ui = Ui::enter()?;
+    let mut view = state.fetch_view(&socket_path);
+    ui.draw_view(&view)?;
+    let mut last_draw = Instant::now();
+
+    loop {
+        if let Some(action) = ui.poll_action(INPUT_POLL_INTERVAL)? {
+            if let Some(should_quit) = handle_common_ui_action(&mut ui, action) {
+                if should_quit {
+                    break;
+                }
+                ui.draw_view(&view)?;
+                last_draw = Instant::now();
+            } else {
+                let mut reset_scroll = false;
+                let changed = match action {
+                    UiAction::Sort(sort_mode) => {
+                        if state.sort_mode == sort_mode {
+                            false
+                        } else {
+                            state.sort_mode = sort_mode;
+                            reset_scroll = true;
+                            true
+                        }
+                    }
+                    UiAction::ToggleHidden => {
+                        state.show_hidden = !state.show_hidden;
+                        reset_scroll = true;
+                        true
+                    }
+                    UiAction::ToggleWatchlistFilter => {
+                        state.watchlist_filter = state.watchlist_filter.next();
+                        reset_scroll = true;
+                        true
+                    }
+                    UiAction::ToggleFlowFilter => {
+                        state.flow_filter = state.flow_filter.next();
+                        reset_scroll = true;
+                        true
+                    }
+                    UiAction::SetWatchlistLabel(label) => {
+                        let message = if state.watchlist_editing {
+                            add_watchlist_label_via_ipc(
+                                &socket_path,
+                                &view.rows,
+                                ui.selected_index(),
+                                label,
+                                state.flow_filter.rule_direction(),
+                            )
+                            .unwrap_or_else(|err| err)
+                        } else {
+                            "Daemon does not support watchlist editing".to_string()
+                        };
+                        ui.set_status_message(message);
+                        view = state.fetch_view(&socket_path);
+                        true
+                    }
+                    UiAction::RemoveWatchlistRule => {
+                        let message = if state.watchlist_editing {
+                            remove_watchlist_rule_via_ipc(
+                                &socket_path,
+                                &view.rows,
+                                ui.selected_index(),
+                            )
+                            .unwrap_or_else(|err| err)
+                        } else {
+                            "Daemon does not support watchlist editing".to_string()
+                        };
+                        ui.set_status_message(message);
+                        view = state.fetch_view(&socket_path);
+                        true
+                    }
+                    _ => unreachable!("common UI actions are handled before viewer actions"),
+                };
+                if changed {
+                    if reset_scroll {
+                        ui.reset_scroll();
+                        view = state.fetch_view(&socket_path);
+                    }
+                    ui.draw_view(&view)?;
+                    last_draw = Instant::now();
+                }
+            }
+        }
+
+        if last_draw.elapsed() >= TUI_REFRESH_INTERVAL {
+            view = state.fetch_view(&socket_path);
+            ui.draw_view(&view)?;
+            last_draw = Instant::now();
+        }
+    }
+
+    Ok(())
+}
+
+struct ViewerState {
+    show_hidden: bool,
+    watchlist_filter: WatchlistFilter,
+    flow_filter: FlowFilter,
+    sort_mode: SortMode,
+    watchlist_editing: bool,
+}
+
+impl ViewerState {
+    fn new() -> Self {
+        Self {
+            show_hidden: false,
+            watchlist_filter: WatchlistFilter::Default,
+            flow_filter: FlowFilter::All,
+            sort_mode: SortMode::DownloadRate,
+            watchlist_editing: false,
+        }
+    }
+
+    fn fetch_view(&mut self, socket_path: &Path) -> TrafficView {
+        match fetch_snapshot(socket_path) {
+            Ok(snapshot) => {
+                self.watchlist_editing = snapshot.watchlist_editing;
+                snapshot_to_view(
+                    &snapshot,
+                    self.show_hidden,
+                    self.watchlist_filter,
+                    self.flow_filter,
+                    self.sort_mode,
+                )
+            }
+            Err(_) => {
+                self.watchlist_editing = false;
+                unavailable_view()
+            }
+        }
+    }
+}
+
+fn handle_common_ui_action(ui: &mut Ui, action: UiAction) -> Option<bool> {
+    match action {
+        UiAction::Quit => Some(true),
+        UiAction::ToggleHelp => {
+            ui.toggle_help();
+            Some(false)
+        }
+        UiAction::ToggleInfo => {
+            ui.toggle_info();
+            Some(false)
+        }
+        UiAction::ToggleMetadata => {
+            ui.toggle_metadata();
+            Some(false)
+        }
+        UiAction::MoveUp => {
+            ui.move_up();
+            Some(false)
+        }
+        UiAction::MoveDown => {
+            ui.move_down();
+            Some(false)
+        }
+        UiAction::Sort(_)
+        | UiAction::ToggleHidden
+        | UiAction::ToggleWatchlistFilter
+        | UiAction::ToggleFlowFilter
+        | UiAction::SetWatchlistLabel(_)
+        | UiAction::RemoveWatchlistRule => None,
+    }
+}

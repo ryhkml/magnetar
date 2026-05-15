@@ -8,7 +8,7 @@ Magnetar is a Linux TUI for tracing realtime network usage by domain, IP, and DN
 - `src/packet.rs`: Ethernet, raw IP, IPv4/IPv6, TCP, and UDP parsing.
 - `src/attribution.rs`: HTTP Host, TLS SNI, DNS traffic, and IP fallback logic.
 - `src/dns.rs`: shared DNS query/response parsing helpers.
-- `src/app.rs`: counters, grouping, sorting, live metadata, and app state.
+- `src/tracker.rs`: counters, grouping, sorting, live metadata, and tracker state.
 - `src/watchlist.rs`: watched/trusted/ignored rule validation and matching.
 - `src/storage.rs`: SQLite buckets, watchlist rules, monthly reports, restore, and retention.
 - `src/ipc.rs`: Unix socket snapshot and watchlist edit protocol for daemon/viewer mode.
@@ -70,7 +70,7 @@ Verify with `cargo build` (not `cargo +nightly build`) before handoff.
 - **KISS (Keep It Simple)**: Prefer stdlib and existing deps (`ratatui`, `rusqlite`, `clap`) over new abstractions. A struct with three fields beats a trait with one impl. Plain functions beat builders for internal call sites.
 - **YAGNI (You Aren't Gonna Need It)**: No config flags, feature toggles, or generic parameters for hypothetical backends. `cap_net_admin` and alternative capture engines stay out until a real consumer lands.
 - **No Laziness — Find Root Causes**: When a parser test fails, fix the byte-level logic, not the fixture. When the TUI flickers, locate the redraw trigger; don't paper over it by widening `tick_rate`. When SQLite contends, identify the writer; don't just retry.
-- **Minimal Impact — Touch Only Needed**: Match the diff to the request. A bug fix in `app.rs` shouldn't reformat `ui.rs` or shuffle module boundaries. Don't agonize over every adjacent line either — if a rename, import move, or one-line cleanup is required for the change to compile cleanly, just do it. Surface unrelated issues as follow-ups; don't silently fold them in.
+- **Minimal Impact — Touch Only Needed**: Match the diff to the request. A bug fix in `tracker.rs` shouldn't reformat `ui.rs` or shuffle module boundaries. Don't agonize over every adjacent line either — if a rename, import move, or one-line cleanup is required for the change to compile cleanly, just do it. Surface unrelated issues as follow-ups; don't silently fold them in.
 
 ## Testing Guidelines
 

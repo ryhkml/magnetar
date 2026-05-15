@@ -101,10 +101,10 @@ impl FlowFilter {
     }
 }
 
-pub struct App {
+pub struct Tracker {
     attributor: Attributor,
     counters: HashMap<Endpoint, Counter>,
-    connection_endpoints: HashMap<ConnectionKey, AppConnectionEntry>,
+    connection_endpoints: HashMap<ConnectionKey, TrackerConnectionEntry>,
     rate_counters: HashMap<Endpoint, RateCounter>,
     metadata_events: VecDeque<PayloadMetadataEvent>,
     rate_started: Instant,
@@ -130,7 +130,7 @@ struct Counter {
 }
 
 #[derive(Debug, Clone)]
-struct AppConnectionEntry {
+struct TrackerConnectionEntry {
     endpoint: Endpoint,
     seen_at: Instant,
 }
@@ -289,7 +289,7 @@ pub struct EndpointUsageSnapshot {
     pub watchlist_label_out: Option<MatchedLabel>,
 }
 
-impl App {
+impl Tracker {
     pub fn new(show_hidden: bool) -> Self {
         Self::with_watchlist(show_hidden, Arc::new(WatchlistEngine::default()))
     }
@@ -328,7 +328,7 @@ impl App {
             }
             self.connection_endpoints.insert(
                 key,
-                AppConnectionEntry {
+                TrackerConnectionEntry {
                     endpoint: endpoint.clone(),
                     seen_at: now,
                 },
@@ -1304,9 +1304,9 @@ mod tests {
             source: AttributionSource::TlsSni,
             protocol: IpProtocol::Tcp,
         };
-        let mut app = App::new(false);
+        let mut tracker = Tracker::new(false);
 
-        app.restore(vec![TrafficSnapshot {
+        tracker.restore(vec![TrafficSnapshot {
             endpoint,
             download_delta: 100,
             upload_delta: 20,
@@ -1314,11 +1314,11 @@ mod tests {
             last_seen: UNIX_EPOCH + Duration::from_secs(120),
         }]);
 
-        let rows = app.rows(Instant::now());
+        let rows = tracker.rows(Instant::now());
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].download_total, 100);
         assert_eq!(rows[0].upload_total, 20);
-        assert!(app.snapshots().is_empty());
+        assert!(tracker.snapshots().is_empty());
     }
 
     #[test]
@@ -1334,9 +1334,9 @@ mod tests {
             RuleTarget::DomainSuffix("example.com".to_string()),
             Label::Watched,
         )]);
-        let mut app = App::with_watchlist(false, Arc::new(engine));
+        let mut tracker = Tracker::with_watchlist(false, Arc::new(engine));
 
-        app.restore(vec![TrafficSnapshot {
+        tracker.restore(vec![TrafficSnapshot {
             endpoint: endpoint.clone(),
             download_delta: 100,
             upload_delta: 20,
@@ -1344,11 +1344,11 @@ mod tests {
             last_seen: UNIX_EPOCH + Duration::from_secs(120),
         }]);
 
-        let rows = app.rows(Instant::now());
+        let rows = tracker.rows(Instant::now());
         let child = rows.iter().find(|row| !row.is_group).unwrap();
         assert_eq!(child.watchlist_label.unwrap().label, Label::Watched);
 
-        let snapshot = app.live_snapshot(Instant::now(), CaptureStatus::NoInterface);
+        let snapshot = tracker.live_snapshot(Instant::now(), CaptureStatus::NoInterface);
         let endpoint_snapshot = snapshot
             .endpoints
             .iter()
@@ -1372,8 +1372,8 @@ mod tests {
             source: AttributionSource::TlsSni,
             protocol: IpProtocol::Tcp,
         };
-        let mut app = App::new(false);
-        app.restore(vec![TrafficSnapshot {
+        let mut tracker = Tracker::new(false);
+        tracker.restore(vec![TrafficSnapshot {
             endpoint: endpoint.clone(),
             download_delta: 100,
             upload_delta: 20,
@@ -1381,7 +1381,8 @@ mod tests {
             last_seen: UNIX_EPOCH + Duration::from_secs(120),
         }]);
         assert!(
-            app.rows(Instant::now())
+            tracker
+                .rows(Instant::now())
                 .iter()
                 .all(|row| row.watchlist_label.is_none())
         );
@@ -1391,16 +1392,17 @@ mod tests {
             RuleTarget::ExactDomain("api.example.com".to_string()),
             Label::Trusted,
         )]);
-        app.replace_watchlist(Arc::new(engine));
+        tracker.replace_watchlist(Arc::new(engine));
 
-        let rows = app.rows(Instant::now());
+        let rows = tracker.rows(Instant::now());
         let child = rows.iter().find(|row| !row.is_group).unwrap();
         assert_eq!(child.endpoint, endpoint);
         assert_eq!(child.watchlist_label.unwrap().label, Label::Trusted);
 
-        app.replace_watchlist(Arc::new(WatchlistEngine::default()));
+        tracker.replace_watchlist(Arc::new(WatchlistEngine::default()));
         assert!(
-            app.rows(Instant::now())
+            tracker
+                .rows(Instant::now())
                 .iter()
                 .all(|row| row.watchlist_label.is_none())
         );
@@ -1425,18 +1427,18 @@ mod tests {
             RuleTarget::ExactIp("93.184.216.34".parse().unwrap()),
             Label::Watched,
         )]);
-        let mut app = App::with_watchlist(true, Arc::new(engine));
+        let mut tracker = Tracker::with_watchlist(true, Arc::new(engine));
 
-        app.restore(vec![TrafficSnapshot {
+        tracker.restore(vec![TrafficSnapshot {
             endpoint: from.clone(),
             download_delta: 100,
             upload_delta: 20,
             first_seen: UNIX_EPOCH + Duration::from_secs(60),
             last_seen: UNIX_EPOCH + Duration::from_secs(120),
         }]);
-        app.migrate_endpoint(&from, &to);
+        tracker.migrate_endpoint(&from, &to);
 
-        let rows = app.rows(Instant::now());
+        let rows = tracker.rows(Instant::now());
         let child = rows.iter().find(|row| !row.is_group).unwrap();
         assert_eq!(child.endpoint, to);
         assert_eq!(child.watchlist_label.unwrap().label, Label::Watched);
@@ -1684,7 +1686,7 @@ mod tests {
 
     #[test]
     fn migrates_existing_connection_counter_when_domain_becomes_known() {
-        let mut app = App::new(true);
+        let mut tracker = Tracker::new(true);
         let first = packet(
             TrafficDirection::Upload,
             [192, 168, 1, 10],
@@ -1702,10 +1704,10 @@ mod tests {
             b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
         );
 
-        app.record_packet(&first, Instant::now());
-        app.record_packet(&second, Instant::now() + Duration::from_secs(1));
+        tracker.record_packet(&first, Instant::now());
+        tracker.record_packet(&second, Instant::now() + Duration::from_secs(1));
 
-        let rows = app.rows(Instant::now() + Duration::from_secs(2));
+        let rows = tracker.rows(Instant::now() + Duration::from_secs(2));
 
         assert!(rows.iter().any(|row| row.display_name == "example.com"));
         assert!(!rows.iter().any(|row| row.endpoint.kind == EndpointKind::Ip));
@@ -1714,7 +1716,7 @@ mod tests {
 
     #[test]
     fn metadata_preview_sanitizes_http_query_string() {
-        let mut app = App::new(true);
+        let mut tracker = Tracker::new(true);
         let packet = packet(
             TrafficDirection::Upload,
             [192, 168, 1, 10],
@@ -1724,9 +1726,9 @@ mod tests {
             b"GET /search?q=secret#frag HTTP/1.1\r\nHost: example.com\r\n\r\n",
         );
 
-        app.record_packet(&packet, Instant::now());
+        tracker.record_packet(&packet, Instant::now());
 
-        let events = app.metadata_events();
+        let events = tracker.metadata_events();
         assert_eq!(events.len(), 1);
         assert!(events[0].line.contains("HTTP GET /search host=example.com"));
         assert!(!events[0].line.contains("q=secret"));
@@ -1735,8 +1737,8 @@ mod tests {
     #[test]
     fn rates_use_fixed_endpoint_buckets_instead_of_packet_samples() {
         let start = Instant::now();
-        let mut app = App::new(true);
-        app.rate_started = start;
+        let mut tracker = Tracker::new(true);
+        tracker.rate_started = start;
         let first = packet(
             TrafficDirection::Download,
             [93, 184, 216, 34],
@@ -1754,14 +1756,14 @@ mod tests {
             b"abcdefghij",
         );
 
-        app.record_packet_at(&first, start, UNIX_EPOCH);
-        app.record_packet_at(&second, start + Duration::from_secs(1), UNIX_EPOCH);
+        tracker.record_packet_at(&first, start, UNIX_EPOCH);
+        tracker.record_packet_at(&second, start + Duration::from_secs(1), UNIX_EPOCH);
 
-        let rows = app.rows(start + Duration::from_secs(1));
+        let rows = tracker.rows(start + Duration::from_secs(1));
         let child = rows.iter().find(|row| !row.is_group).unwrap();
         assert_eq!(child.download_rate, 3.0);
 
-        let rows = app.rows(start + Duration::from_secs(5));
+        let rows = tracker.rows(start + Duration::from_secs(5));
         let child = rows.iter().find(|row| !row.is_group).unwrap();
         assert_eq!(child.download_rate, 2.0);
     }
@@ -1769,8 +1771,8 @@ mod tests {
     #[test]
     fn prunes_stale_connection_endpoint_cache_entries() {
         let start = Instant::now();
-        let mut app = App::new(true);
-        app.last_connection_prune = start;
+        let mut tracker = Tracker::new(true);
+        tracker.last_connection_prune = start;
         let first = packet(
             TrafficDirection::Upload,
             [192, 168, 1, 10],
@@ -1788,22 +1790,22 @@ mod tests {
             b"",
         );
 
-        app.record_packet_at(&first, start, UNIX_EPOCH);
-        assert_eq!(app.connection_endpoints.len(), 1);
+        tracker.record_packet_at(&first, start, UNIX_EPOCH);
+        assert_eq!(tracker.connection_endpoints.len(), 1);
 
-        app.record_packet_at(
+        tracker.record_packet_at(
             &second,
             start + CONNECTION_ENDPOINT_TTL + CONNECTION_ENDPOINT_PRUNE_INTERVAL,
             UNIX_EPOCH + Duration::from_secs(1),
         );
 
-        assert_eq!(app.connection_endpoints.len(), 1);
+        assert_eq!(tracker.connection_endpoints.len(), 1);
     }
 
     #[test]
     fn download_rate_sort_uses_total_bytes_as_tiebreaker() {
-        let mut app = App::new(false);
-        app.restore(vec![
+        let mut tracker = Tracker::new(false);
+        tracker.restore(vec![
             TrafficSnapshot {
                 endpoint: Endpoint {
                     kind: EndpointKind::Domain,
@@ -1830,15 +1832,15 @@ mod tests {
             },
         ]);
 
-        let rows = app.rows(Instant::now());
+        let rows = tracker.rows(Instant::now());
         assert_eq!(rows[0].display_name, "large.example");
     }
 
     #[test]
     fn downloaded_sort_uses_download_total() {
-        let mut app = App::new(false);
-        app.set_sort_mode(SortMode::Downloaded);
-        app.restore(vec![
+        let mut tracker = Tracker::new(false);
+        tracker.set_sort_mode(SortMode::Downloaded);
+        tracker.restore(vec![
             TrafficSnapshot {
                 endpoint: Endpoint {
                     kind: EndpointKind::Domain,
@@ -1865,15 +1867,15 @@ mod tests {
             },
         ]);
 
-        let rows = app.rows(Instant::now());
+        let rows = tracker.rows(Instant::now());
         assert_eq!(rows[0].display_name, "download-heavy.example");
     }
 
     #[test]
     fn uploaded_sort_uses_upload_total() {
-        let mut app = App::new(false);
-        app.set_sort_mode(SortMode::Uploaded);
-        app.restore(vec![
+        let mut tracker = Tracker::new(false);
+        tracker.set_sort_mode(SortMode::Uploaded);
+        tracker.restore(vec![
             TrafficSnapshot {
                 endpoint: Endpoint {
                     kind: EndpointKind::Domain,
@@ -1900,14 +1902,14 @@ mod tests {
             },
         ]);
 
-        let rows = app.rows(Instant::now());
+        let rows = tracker.rows(Instant::now());
         assert_eq!(rows[0].display_name, "upload-heavy.example");
     }
 
     #[test]
     fn groups_domains_by_registrable_domain_without_product_aliases() {
-        let mut app = App::new(false);
-        app.restore(vec![
+        let mut tracker = Tracker::new(false);
+        tracker.restore(vec![
             TrafficSnapshot {
                 endpoint: Endpoint {
                     kind: EndpointKind::Domain,
@@ -1934,7 +1936,7 @@ mod tests {
             },
         ]);
 
-        let rows = app.rows(Instant::now());
+        let rows = tracker.rows(Instant::now());
         let group_names = rows
             .iter()
             .filter(|row| row.is_group)
@@ -1948,8 +1950,8 @@ mod tests {
 
     #[test]
     fn groups_same_domain_across_sources_and_protocols() {
-        let mut app = App::new(false);
-        app.restore(vec![
+        let mut tracker = Tracker::new(false);
+        tracker.restore(vec![
             TrafficSnapshot {
                 endpoint: Endpoint {
                     kind: EndpointKind::Domain,
@@ -1976,7 +1978,7 @@ mod tests {
             },
         ]);
 
-        let rows = app.rows(Instant::now());
+        let rows = tracker.rows(Instant::now());
         let group_count = rows
             .iter()
             .filter(|row| row.is_group && row.display_name == "spotify.com")
@@ -2002,9 +2004,9 @@ mod tests {
 
     #[test]
     fn name_sort_orders_children_by_display_name_within_group() {
-        let mut app = App::new(false);
-        app.set_sort_mode(SortMode::Name);
-        app.restore(vec![
+        let mut tracker = Tracker::new(false);
+        tracker.set_sort_mode(SortMode::Name);
+        tracker.restore(vec![
             TrafficSnapshot {
                 endpoint: Endpoint {
                     kind: EndpointKind::Domain,
@@ -2043,7 +2045,7 @@ mod tests {
             },
         ]);
 
-        let rows = app.rows(Instant::now());
+        let rows = tracker.rows(Instant::now());
 
         assert_eq!(rows[0].display_name, "google.com");
         assert_eq!(rows[1].display_name, "a.google.com");
@@ -2053,9 +2055,9 @@ mod tests {
 
     #[test]
     fn keeps_root_domain_as_child_when_it_has_direct_traffic() {
-        let mut app = App::new(false);
-        app.set_sort_mode(SortMode::Name);
-        app.restore(vec![
+        let mut tracker = Tracker::new(false);
+        tracker.set_sort_mode(SortMode::Name);
+        tracker.restore(vec![
             TrafficSnapshot {
                 endpoint: Endpoint {
                     kind: EndpointKind::Domain,
@@ -2082,7 +2084,7 @@ mod tests {
             },
         ]);
 
-        let rows = app.rows(Instant::now());
+        let rows = tracker.rows(Instant::now());
 
         assert_eq!(rows[0].display_name, "example.com");
         assert!(rows[0].is_group);
@@ -2096,8 +2098,8 @@ mod tests {
 
     #[test]
     fn merges_duplicate_child_rows_with_same_display_name_and_source() {
-        let mut app = App::new(false);
-        app.restore(vec![
+        let mut tracker = Tracker::new(false);
+        tracker.restore(vec![
             TrafficSnapshot {
                 endpoint: Endpoint {
                     kind: EndpointKind::Domain,
@@ -2124,7 +2126,7 @@ mod tests {
             },
         ]);
 
-        let rows = app.rows(Instant::now());
+        let rows = tracker.rows(Instant::now());
         let child_rows = rows
             .iter()
             .filter(|row| !row.is_group && row.display_name == "mozilla.cloudflare-dns.com")
@@ -2137,8 +2139,8 @@ mod tests {
 
     #[test]
     fn groups_ip_endpoints_by_address_and_shows_child_ports() {
-        let mut app = App::new(true);
-        app.restore(vec![
+        let mut tracker = Tracker::new(true);
+        tracker.restore(vec![
             TrafficSnapshot {
                 endpoint: Endpoint {
                     kind: EndpointKind::Ip,
@@ -2165,7 +2167,7 @@ mod tests {
             },
         ]);
 
-        let rows = app.rows(Instant::now());
+        let rows = tracker.rows(Instant::now());
 
         assert_eq!(rows[0].display_name, "192.168.19.19");
         assert!(rows[0].is_group);
