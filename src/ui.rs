@@ -486,9 +486,7 @@ fn metadata_event_matches_row(event: &PayloadMetadataEvent, row: &TrafficRow) ->
         return event.endpoint.kind == row.endpoint.kind && event.group_name == row.display_name;
     }
 
-    event.endpoint.kind == row.endpoint.kind
-        && event.endpoint.source == row.endpoint.source
-        && event.display_name == row.display_name
+    event.endpoint == row.endpoint
 }
 
 fn format_event_age(seen_at: u64) -> String {
@@ -840,6 +838,53 @@ mod tests {
         ];
 
         assert_eq!(visible_totals(&rows), (600, 60));
+    }
+
+    #[test]
+    fn metadata_event_matches_only_same_ip_port_for_child_row() {
+        let row = TrafficRow {
+            endpoint: Endpoint {
+                kind: EndpointKind::Ip,
+                name: "140.248.128.158:443".to_string(),
+                source: AttributionSource::RawIp,
+                protocol: IpProtocol::Tcp,
+            },
+            display_name: ":443".to_string(),
+            depth: 2,
+            is_group: false,
+            download_total: 0,
+            upload_total: 0,
+            download_rate: 0.0,
+            upload_rate: 0.0,
+            last_seen: UNIX_EPOCH,
+            watchlist_label: None,
+            watchlist_label_in: None,
+            watchlist_label_out: None,
+        };
+
+        let matching = PayloadMetadataEvent {
+            endpoint: row.endpoint.clone(),
+            group_name: "140.248.128.158".to_string(),
+            display_name: ":443".to_string(),
+            seen_at: 0,
+            line: String::new(),
+        };
+
+        let different_ip_same_port = PayloadMetadataEvent {
+            endpoint: Endpoint {
+                kind: EndpointKind::Ip,
+                name: "162.159.140.229:443".to_string(),
+                source: AttributionSource::RawIp,
+                protocol: IpProtocol::Tcp,
+            },
+            group_name: "162.159.140.229".to_string(),
+            display_name: ":443".to_string(),
+            seen_at: 0,
+            line: String::new(),
+        };
+
+        assert!(metadata_event_matches_row(&matching, &row));
+        assert!(!metadata_event_matches_row(&different_ip_same_port, &row));
     }
 
     #[test]
