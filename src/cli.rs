@@ -14,6 +14,7 @@ pub enum Command {
         target: String,
         label: String,
         protocol: Option<String>,
+        direction: Option<String>,
     },
     WatchlistList {
         label: Option<String>,
@@ -57,7 +58,7 @@ impl Cli {
         "Usage: magnetar [--interface IFACE] [--db PATH]\n\
          \n\
          Watchlist management:\n\
-           magnetar [--db PATH] watchlist add <target> <label> [--protocol tcp|udp]\n\
+           magnetar [--db PATH] watchlist add <target> <label> [--protocol tcp|udp] [--direction in|out]\n\
            magnetar [--db PATH] watchlist list [--label watched|trusted|ignored]\n\
            magnetar [--db PATH] watchlist rm <id>\n\
          \n\
@@ -87,12 +88,19 @@ fn parse_watchlist<I: Iterator<Item = String>>(
                 .next()
                 .ok_or_else(|| "watchlist add requires <label>".to_string())?;
             let mut protocol = None;
+            let mut direction = None;
             while let Some(arg) = args.next() {
                 match arg.as_str() {
                     "--protocol" => {
                         protocol = Some(
                             args.next()
                                 .ok_or_else(|| "--protocol requires a value".to_string())?,
+                        );
+                    }
+                    "--direction" => {
+                        direction = Some(
+                            args.next()
+                                .ok_or_else(|| "--direction requires a value".to_string())?,
                         );
                     }
                     other => {
@@ -104,6 +112,7 @@ fn parse_watchlist<I: Iterator<Item = String>>(
                 target,
                 label,
                 protocol,
+                direction,
             })
         }
         "list" => {
@@ -139,5 +148,85 @@ fn parse_watchlist<I: Iterator<Item = String>>(
             Ok(Command::WatchlistRm { id })
         }
         other => Err(format!("unknown watchlist subcommand: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Command, String> {
+        let mut iter = args.iter().map(|s| s.to_string()).peekable();
+        parse_watchlist(&mut iter)
+    }
+
+    #[test]
+    fn watchlist_add_parses_direction_in() {
+        let cmd = parse(&["add", "example.com", "watched", "--direction", "in"]).unwrap();
+        match cmd {
+            Command::WatchlistAdd {
+                target,
+                label,
+                protocol,
+                direction,
+            } => {
+                assert_eq!(target, "example.com");
+                assert_eq!(label, "watched");
+                assert!(protocol.is_none());
+                assert_eq!(direction.as_deref(), Some("in"));
+            }
+            _ => panic!("unexpected command"),
+        }
+    }
+
+    #[test]
+    fn watchlist_add_parses_direction_out() {
+        let cmd = parse(&["add", "1.2.3.4", "trusted", "--direction", "out"]).unwrap();
+        match cmd {
+            Command::WatchlistAdd { direction, .. } => {
+                assert_eq!(direction.as_deref(), Some("out"));
+            }
+            _ => panic!("unexpected command"),
+        }
+    }
+
+    #[test]
+    fn watchlist_add_combines_protocol_and_direction() {
+        let cmd = parse(&[
+            "add",
+            "example.com",
+            "watched",
+            "--protocol",
+            "tcp",
+            "--direction",
+            "out",
+        ])
+        .unwrap();
+        match cmd {
+            Command::WatchlistAdd {
+                protocol,
+                direction,
+                ..
+            } => {
+                assert_eq!(protocol.as_deref(), Some("tcp"));
+                assert_eq!(direction.as_deref(), Some("out"));
+            }
+            _ => panic!("unexpected command"),
+        }
+    }
+
+    #[test]
+    fn watchlist_add_direction_default_is_none() {
+        let cmd = parse(&["add", "example.com", "watched"]).unwrap();
+        match cmd {
+            Command::WatchlistAdd { direction, .. } => assert!(direction.is_none()),
+            _ => panic!("unexpected command"),
+        }
+    }
+
+    #[test]
+    fn watchlist_add_direction_requires_value() {
+        let err = parse(&["add", "example.com", "watched", "--direction"]).unwrap_err();
+        assert!(err.contains("--direction requires a value"));
     }
 }

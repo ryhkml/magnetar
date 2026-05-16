@@ -1,9 +1,10 @@
 use crate::packet::Packet;
 use serde::{Deserialize, Serialize};
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;
 use std::mem;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
 const ETH_P_ALL: u16 = 0x0003;
@@ -214,6 +215,12 @@ impl CaptureManager {
 }
 
 pub fn default_interface() -> io::Result<Option<String>> {
+    if let Some(interface) = outbound_interface()
+        && is_usable_interface(&interface)
+    {
+        return Ok(Some(interface));
+    }
+
     if let Some(interface) = default_route_interface()? {
         return Ok(Some(interface));
     }
@@ -226,6 +233,128 @@ pub fn default_interface() -> io::Result<Option<String>> {
     }
 
     Ok(None)
+}
+
+fn outbound_interface() -> Option<String> {
+    const PROBE_V4: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
+    const PROBE_V6: Ipv6Addr = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
+
+    if let Some(local) = local_addr_for_remote(IpAddr::V4(PROBE_V4))
+        && let Some(name) = interface_for_ip(local)
+    {
+        return Some(name);
+    }
+    if let Some(local) = local_addr_for_remote(IpAddr::V6(PROBE_V6))
+        && let Some(name) = interface_for_ip(local)
+    {
+        return Some(name);
+    }
+    None
+}
+
+fn local_addr_for_remote(remote: IpAddr) -> Option<IpAddr> {
+    let af = match remote {
+        IpAddr::V4(_) => libc::AF_INET,
+        IpAddr::V6(_) => libc::AF_INET6,
+    };
+    let fd = unsafe { libc::socket(af, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return None;
+    }
+
+    let result = (|| -> Option<IpAddr> {
+        match remote {
+            IpAddr::V4(v4) => {
+                let mut sa: libc::sockaddr_in = unsafe { mem::zeroed() };
+                sa.sin_family = libc::AF_INET as libc::sa_family_t;
+                sa.sin_port = 53u16.to_be();
+                sa.sin_addr.s_addr = u32::from_be_bytes(v4.octets()).to_be();
+                let len = mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+                let ret = unsafe { libc::connect(fd, (&raw const sa).cast(), len) };
+                if ret < 0 {
+                    return None;
+                }
+                let mut local: libc::sockaddr_in = unsafe { mem::zeroed() };
+                let mut local_len = len;
+                let ret = unsafe { libc::getsockname(fd, (&raw mut local).cast(), &mut local_len) };
+                if ret < 0 {
+                    return None;
+                }
+                let addr = Ipv4Addr::from(u32::from_be(local.sin_addr.s_addr));
+                if addr.is_unspecified() || addr.is_loopback() {
+                    None
+                } else {
+                    Some(IpAddr::V4(addr))
+                }
+            }
+            IpAddr::V6(v6) => {
+                let mut sa: libc::sockaddr_in6 = unsafe { mem::zeroed() };
+                sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+                sa.sin6_port = 53u16.to_be();
+                sa.sin6_addr.s6_addr = v6.octets();
+                let len = mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
+                let ret = unsafe { libc::connect(fd, (&raw const sa).cast(), len) };
+                if ret < 0 {
+                    return None;
+                }
+                let mut local: libc::sockaddr_in6 = unsafe { mem::zeroed() };
+                let mut local_len = len;
+                let ret = unsafe { libc::getsockname(fd, (&raw mut local).cast(), &mut local_len) };
+                if ret < 0 {
+                    return None;
+                }
+                let addr = Ipv6Addr::from(local.sin6_addr.s6_addr);
+                if addr.is_unspecified() || addr.is_loopback() {
+                    None
+                } else {
+                    Some(IpAddr::V6(addr))
+                }
+            }
+        }
+    })();
+
+    unsafe { libc::close(fd) };
+    result
+}
+
+fn interface_for_ip(target: IpAddr) -> Option<String> {
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut ifap) } < 0 || ifap.is_null() {
+        return None;
+    }
+
+    let mut result = None;
+    let mut cur = ifap;
+    while !cur.is_null() {
+        let ifa = unsafe { &*cur };
+        if !ifa.ifa_addr.is_null() && !ifa.ifa_name.is_null() {
+            let family = unsafe { (*ifa.ifa_addr).sa_family } as i32;
+            let addr = match (family, target) {
+                (libc::AF_INET, IpAddr::V4(_)) => {
+                    let sin: *const libc::sockaddr_in = ifa.ifa_addr.cast();
+                    let raw = unsafe { (*sin).sin_addr.s_addr };
+                    Some(IpAddr::V4(Ipv4Addr::from(u32::from_be(raw))))
+                }
+                (libc::AF_INET6, IpAddr::V6(_)) => {
+                    let sin6: *const libc::sockaddr_in6 = ifa.ifa_addr.cast();
+                    let octets = unsafe { (*sin6).sin6_addr.s6_addr };
+                    Some(IpAddr::V6(Ipv6Addr::from(octets)))
+                }
+                _ => None,
+            };
+            if addr == Some(target) {
+                let name = unsafe { CStr::from_ptr(ifa.ifa_name) }
+                    .to_string_lossy()
+                    .into_owned();
+                result = Some(name);
+                break;
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+
+    unsafe { libc::freeifaddrs(ifap) };
+    result
 }
 
 pub fn permission_help(binary: &str) -> String {
@@ -423,5 +552,25 @@ mod tests {
         );
         assert_eq!(packet_direction(libc::PACKET_BROADCAST), None);
         assert_eq!(packet_direction(libc::PACKET_MULTICAST), None);
+    }
+
+    #[test]
+    fn loopback_address_maps_to_lo_interface() {
+        let name = interface_for_ip(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(name.as_deref(), Some("lo"));
+    }
+
+    #[test]
+    fn unmatched_address_returns_none() {
+        // TEST-NET-1 (RFC 5737) — guaranteed not assigned to any local interface.
+        let name = interface_for_ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+        assert!(name.is_none());
+    }
+
+    #[test]
+    fn local_addr_probe_handles_unreachable_remote_gracefully() {
+        // 0.0.0.0 is unspecified; connect() should either fail or yield a useless local addr.
+        // Either way, the helper must not panic and must return Option cleanly.
+        let _ = local_addr_for_remote(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     }
 }

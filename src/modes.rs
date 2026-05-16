@@ -12,12 +12,34 @@ use magnetar::ipc::{
 use magnetar::tracker::{FlowFilter, SortMode, WatchlistFilter};
 use magnetar::ui::{TrafficView, Ui, UiAction};
 use std::io;
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const INPUT_POLL_INTERVAL: Duration = Duration::from_millis(1);
 const TUI_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
-const LOOP_IDLE_SLEEP: Duration = Duration::from_millis(5);
+
+fn stdin_fd() -> RawFd {
+    io::stdin().as_raw_fd()
+}
+
+fn redraw_timeout_ms(last_draw: Instant) -> i32 {
+    TUI_REFRESH_INTERVAL
+        .saturating_sub(last_draw.elapsed())
+        .as_millis()
+        .min(i32::MAX as u128) as i32
+}
+
+fn poll_fds(pfds: &mut [libc::pollfd], timeout_ms: i32) -> io::Result<bool> {
+    let ret = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms) };
+    if ret < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    Ok(true)
+}
 
 pub(crate) fn run_daemon(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let socket_path = default_socket_path();
@@ -82,9 +104,39 @@ pub(crate) fn run_user_tui(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let mut runtime = CaptureRuntime::new(cli.interface, cli.db_path, false)?;
     let mut ui = Ui::enter()?;
     let mut last_draw = Instant::now();
+    let stdin = stdin_fd();
 
     loop {
-        if let Some(action) = ui.poll_action(INPUT_POLL_INTERVAL)? {
+        runtime.run_periodics()?;
+
+        let mut pfds = [
+            libc::pollfd {
+                fd: stdin,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: -1,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds = if let Some(fd) = runtime.capture_fd() {
+            pfds[1].fd = fd;
+            2
+        } else {
+            1
+        };
+        let timeout_ms = runtime
+            .next_poll_timeout_ms()
+            .min(redraw_timeout_ms(last_draw));
+        if !poll_fds(&mut pfds[..nfds], timeout_ms)? {
+            continue;
+        }
+
+        if pfds[0].revents & libc::POLLIN != 0
+            && let Some(action) = ui.poll_action(Duration::ZERO)?
+        {
             if let Some(should_quit) = handle_common_ui_action(&mut ui, action) {
                 if should_quit {
                     break;
@@ -155,15 +207,13 @@ pub(crate) fn run_user_tui(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
-        let received_packets = runtime.tick()?;
+        if nfds == 2 && pfds[1].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
+            runtime.drain_packets()?;
+        }
 
         if last_draw.elapsed() >= TUI_REFRESH_INTERVAL {
             ui.draw(&mut runtime.tracker, &runtime.capture.status())?;
             last_draw = Instant::now();
-        }
-
-        if !received_packets {
-            std::thread::sleep(LOOP_IDLE_SLEEP);
         }
     }
 
@@ -177,9 +227,21 @@ pub(crate) fn run_viewer(socket_path: PathBuf) -> Result<(), Box<dyn std::error:
     let mut view = state.fetch_view(&socket_path);
     ui.draw_view(&view)?;
     let mut last_draw = Instant::now();
+    let stdin = stdin_fd();
 
     loop {
-        if let Some(action) = ui.poll_action(INPUT_POLL_INTERVAL)? {
+        let mut pfds = [libc::pollfd {
+            fd: stdin,
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+        if !poll_fds(&mut pfds, redraw_timeout_ms(last_draw))? {
+            continue;
+        }
+
+        if pfds[0].revents & libc::POLLIN != 0
+            && let Some(action) = ui.poll_action(Duration::ZERO)?
+        {
             if let Some(should_quit) = handle_common_ui_action(&mut ui, action) {
                 if should_quit {
                     break;
