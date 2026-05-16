@@ -213,6 +213,7 @@ pub(crate) fn run_watchlist_command(
             target,
             label,
             protocol,
+            direction,
         } => {
             let parsed_target = parse_target(&target).map_err(io::Error::other)?;
             let parsed_label = Label::parse(&label).ok_or_else(|| {
@@ -224,17 +225,31 @@ pub(crate) fn run_watchlist_command(
                 Some(value) => Some(parse_protocol(&value).map_err(io::Error::other)?),
                 None => None,
             };
+            let parsed_direction = match direction {
+                Some(value) => Some(RuleDirection::parse(&value).ok_or_else(|| {
+                    io::Error::other(format!("invalid direction '{value}' (use in or out)"))
+                })?),
+                None => None,
+            };
             if db_path.is_none()
-                && let Some(response) =
-                    try_daemon_watchlist_set(&parsed_target, parsed_label, parsed_protocol)?
+                && let Some(response) = try_daemon_watchlist_set(
+                    &parsed_target,
+                    parsed_label,
+                    parsed_protocol,
+                    parsed_direction,
+                )?
             {
                 print_edit_response(response);
                 return Ok(());
             }
 
             let storage = Storage::open(db_path)?;
-            let id =
-                storage.set_watchlist_rule(&parsed_target, parsed_label, parsed_protocol, None)?;
+            let id = storage.set_watchlist_rule(
+                &parsed_target,
+                parsed_label,
+                parsed_protocol,
+                parsed_direction,
+            )?;
             println!(
                 "set rule #{} {} {} {}",
                 id.get(),
@@ -284,6 +299,7 @@ fn try_daemon_watchlist_set(
     target: &RuleTarget,
     label: Label,
     protocol: Option<magnetar::packet::IpProtocol>,
+    direction: Option<RuleDirection>,
 ) -> Result<Option<IpcEditResponse>, Box<dyn std::error::Error>> {
     let socket_path = default_socket_path();
     match fetch_snapshot(&socket_path) {
@@ -292,7 +308,7 @@ fn try_daemon_watchlist_set(
             target,
             label,
             protocol,
-            None,
+            direction,
         )?)),
         Ok(_) => Err(io::Error::other(
             "daemon does not support watchlist editing; stop daemon or upgrade it",

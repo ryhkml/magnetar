@@ -10,10 +10,11 @@ const DNS_TTL: Duration = Duration::from_secs(300);
 const CONNECTION_TTL: Duration = Duration::from_secs(120);
 const PENDING_TTL: Duration = Duration::from_secs(10);
 const PRUNE_INTERVAL: Duration = Duration::from_millis(100);
-const MAX_PENDING_PAYLOAD: usize = 16 * 1024;
+const MAX_PENDING_PAYLOAD: usize = 8 * 1024;
 const MAX_DNS_CACHE_ENTRIES: usize = 10_000;
 const MAX_CONNECTION_ENTRIES: usize = 50_000;
-const MAX_PENDING_PAYLOAD_ENTRIES: usize = 10_000;
+const MAX_PENDING_PAYLOAD_ENTRIES: usize = 2_000;
+const PENDING_CAP_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum EndpointKind {
@@ -80,6 +81,8 @@ pub struct Attributor {
     dns_cache: HashMap<IpAddr, DnsEntry>,
     connections: HashMap<ConnectionKey, ConnectionEntry>,
     pending_payloads: HashMap<ConnectionKey, PendingPayload>,
+    pending_payload_cap_hits: u64,
+    last_pending_cap_log: Option<Instant>,
     last_prune: Option<Instant>,
 }
 
@@ -145,7 +148,22 @@ impl Attributor {
             return endpoint;
         }
 
-        raw_ip_endpoint(packet)
+        let endpoint = raw_ip_endpoint(packet);
+        if let Some(key) = packet.connection_key() {
+            self.remember_connection(key, endpoint.clone(), now);
+        }
+        endpoint
+    }
+
+    pub fn previous_endpoint_for(&self, key: &ConnectionKey) -> Option<Endpoint> {
+        self.connections
+            .get(key)
+            .map(|entry| entry.endpoint.clone())
+    }
+
+    pub fn forget_connections_for_endpoint(&mut self, endpoint: &Endpoint) {
+        self.connections
+            .retain(|_, entry| &entry.endpoint != endpoint);
     }
 
     fn remember_connection(&mut self, key: ConnectionKey, endpoint: Endpoint, now: Instant) {
@@ -219,7 +237,9 @@ impl Attributor {
             };
             if !self.dns_cache.contains_key(&addr) && self.dns_cache.len() >= MAX_DNS_CACHE_ENTRIES
             {
-                self.evict_oldest_dns_entry();
+                evict_oldest_entries(&mut self.dns_cache, MAX_DNS_CACHE_ENTRIES - 1, |e| {
+                    e.seen_at
+                });
             }
             self.dns_cache.insert(
                 addr,
@@ -250,6 +270,7 @@ impl Attributor {
         self.pending_payloads
             .retain(|_, entry| now.saturating_duration_since(entry.seen_at) <= PENDING_TTL);
         self.cap_maps();
+        self.maybe_log_pending_cap_hits(now);
     }
 
     fn prune_if_due(&mut self, now: Instant) {
@@ -265,48 +286,58 @@ impl Attributor {
     }
 
     fn cap_maps(&mut self) {
-        while self.dns_cache.len() > MAX_DNS_CACHE_ENTRIES {
-            self.evict_oldest_dns_entry();
-        }
-        while self.connections.len() > MAX_CONNECTION_ENTRIES {
-            self.evict_oldest_connection_entry();
-        }
-        while self.pending_payloads.len() > MAX_PENDING_PAYLOAD_ENTRIES {
-            self.evict_oldest_pending_payload();
-        }
-    }
-
-    fn evict_oldest_dns_entry(&mut self) {
-        if let Some(addr) = self
-            .dns_cache
-            .iter()
-            .min_by_key(|(_, entry)| entry.seen_at)
-            .map(|(addr, _)| *addr)
-        {
-            self.dns_cache.remove(&addr);
-        }
-    }
-
-    fn evict_oldest_connection_entry(&mut self) {
-        if let Some(key) = self
-            .connections
-            .iter()
-            .min_by_key(|(_, entry)| entry.seen_at)
-            .map(|(key, _)| key.clone())
-        {
-            self.connections.remove(&key);
-        }
-    }
-
-    fn evict_oldest_pending_payload(&mut self) {
-        if let Some(key) = self
+        evict_oldest_entries(&mut self.dns_cache, MAX_DNS_CACHE_ENTRIES, |e| e.seen_at);
+        evict_oldest_entries(&mut self.connections, MAX_CONNECTION_ENTRIES, |e| e.seen_at);
+        let pending_excess = self
             .pending_payloads
-            .iter()
-            .min_by_key(|(_, entry)| entry.seen_at)
-            .map(|(key, _)| key.clone())
-        {
-            self.pending_payloads.remove(&key);
+            .len()
+            .saturating_sub(MAX_PENDING_PAYLOAD_ENTRIES);
+        if pending_excess > 0 {
+            self.pending_payload_cap_hits = self
+                .pending_payload_cap_hits
+                .saturating_add(pending_excess as u64);
         }
+        evict_oldest_entries(
+            &mut self.pending_payloads,
+            MAX_PENDING_PAYLOAD_ENTRIES,
+            |e| e.seen_at,
+        );
+    }
+
+    fn maybe_log_pending_cap_hits(&mut self, now: Instant) {
+        if self.pending_payload_cap_hits == 0 {
+            return;
+        }
+        let due = self
+            .last_pending_cap_log
+            .is_none_or(|last| now.saturating_duration_since(last) >= PENDING_CAP_LOG_INTERVAL);
+        if !due {
+            return;
+        }
+        eprintln!(
+            "info: pending-payload cap evicted {} entries since last log",
+            self.pending_payload_cap_hits
+        );
+        self.pending_payload_cap_hits = 0;
+        self.last_pending_cap_log = Some(now);
+    }
+}
+
+pub(crate) fn evict_oldest_entries<K, V>(
+    map: &mut HashMap<K, V>,
+    target_len: usize,
+    seen_at: impl Fn(&V) -> Instant,
+) where
+    K: Clone + Eq + std::hash::Hash,
+{
+    if map.len() <= target_len {
+        return;
+    }
+    let excess = map.len() - target_len;
+    let mut victims: Vec<(K, Instant)> = map.iter().map(|(k, v)| (k.clone(), seen_at(v))).collect();
+    victims.sort_unstable_by_key(|(_, t)| *t);
+    for (key, _) in victims.into_iter().take(excess) {
+        map.remove(&key);
     }
 }
 
@@ -520,7 +551,182 @@ fn strip_http_host_port(value: &str) -> &str {
 mod tests {
     use super::*;
     use std::net::IpAddr;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn evict_oldest_entries_drops_only_the_oldest_excess() {
+        let mut map: HashMap<u32, Instant> = HashMap::new();
+        let base = Instant::now();
+        for i in 0..60_000u32 {
+            map.insert(i, base + Duration::from_millis(u64::from(i)));
+        }
+        evict_oldest_entries(&mut map, 50_000, |seen_at| *seen_at);
+
+        assert_eq!(map.len(), 50_000);
+        for i in 0..10_000u32 {
+            assert!(!map.contains_key(&i), "oldest entry {i} should be evicted");
+        }
+        for i in 10_000..60_000u32 {
+            assert!(map.contains_key(&i), "newer entry {i} should be kept");
+        }
+    }
+
+    #[test]
+    fn previous_endpoint_returns_last_attributed_endpoint() {
+        let mut attributor = Attributor::default();
+        let now = Instant::now();
+        let packet = Packet {
+            protocol: IpProtocol::Tcp,
+            source: IpAddr::from([192, 168, 1, 10]),
+            destination: IpAddr::from([93, 184, 216, 34]),
+            source_port: Some(49152),
+            destination_port: Some(443),
+            direction: TrafficDirection::Upload,
+            byte_len: 0,
+            payload: b"",
+        };
+        let key = packet.connection_key().unwrap();
+        assert!(attributor.previous_endpoint_for(&key).is_none());
+
+        let first = attributor.attribute(&packet, now);
+        assert_eq!(
+            attributor.previous_endpoint_for(&key).as_ref(),
+            Some(&first)
+        );
+    }
+
+    #[test]
+    fn prunes_stale_connections_after_ttl() {
+        let mut attributor = Attributor::default();
+        let start = Instant::now();
+        let first = Packet {
+            protocol: IpProtocol::Tcp,
+            source: IpAddr::from([192, 168, 1, 10]),
+            destination: IpAddr::from([93, 184, 216, 34]),
+            source_port: Some(49152),
+            destination_port: Some(443),
+            direction: TrafficDirection::Upload,
+            byte_len: 0,
+            payload: b"",
+        };
+        attributor.attribute(&first, start);
+        assert_eq!(attributor.connections.len(), 1);
+
+        let second = Packet {
+            protocol: IpProtocol::Tcp,
+            source: IpAddr::from([192, 168, 1, 10]),
+            destination: IpAddr::from([93, 184, 216, 35]),
+            source_port: Some(49153),
+            destination_port: Some(443),
+            direction: TrafficDirection::Upload,
+            byte_len: 0,
+            payload: b"",
+        };
+        attributor.attribute(&second, start + CONNECTION_TTL + PRUNE_INTERVAL);
+        assert_eq!(attributor.connections.len(), 1);
+    }
+
+    #[test]
+    fn forget_connections_drops_only_matching_endpoint_entries() {
+        let mut attributor = Attributor::default();
+        let now = Instant::now();
+        let first = Packet {
+            protocol: IpProtocol::Tcp,
+            source: IpAddr::from([192, 168, 1, 10]),
+            destination: IpAddr::from([93, 184, 216, 34]),
+            source_port: Some(49152),
+            destination_port: Some(443),
+            direction: TrafficDirection::Upload,
+            byte_len: 0,
+            payload: b"",
+        };
+        let second = Packet {
+            protocol: IpProtocol::Tcp,
+            source: IpAddr::from([192, 168, 1, 10]),
+            destination: IpAddr::from([93, 184, 216, 35]),
+            source_port: Some(49153),
+            destination_port: Some(443),
+            direction: TrafficDirection::Upload,
+            byte_len: 0,
+            payload: b"",
+        };
+        let first_endpoint = attributor.attribute(&first, now);
+        attributor.attribute(&second, now);
+        assert_eq!(attributor.connections.len(), 2);
+
+        attributor.forget_connections_for_endpoint(&first_endpoint);
+        assert_eq!(attributor.connections.len(), 1);
+    }
+
+    #[test]
+    fn pending_payload_cap_evicts_oldest_and_records_hits() {
+        let mut attributor = Attributor::default();
+        let base = Instant::now();
+        let payload: &[u8] = b"garbage-not-http-or-tls";
+
+        for i in 0..3_000u16 {
+            let now = base + Duration::from_micros(u64::from(i) * 10);
+            let packet = Packet {
+                protocol: IpProtocol::Tcp,
+                source: IpAddr::from([192, 168, 1, 10]),
+                destination: IpAddr::from([93, 184, 216, 34]),
+                source_port: Some(40_000u16.wrapping_add(i)),
+                destination_port: Some(443),
+                direction: TrafficDirection::Upload,
+                byte_len: payload.len() as u64,
+                payload,
+            };
+            attributor.attribute(&packet, now);
+        }
+        assert_eq!(attributor.pending_payloads.len(), 3_000);
+        assert_eq!(attributor.pending_payload_cap_hits, 0);
+
+        // Engage the log throttle so the eviction counter stays observable in this test.
+        attributor.last_pending_cap_log = Some(base);
+        let trigger_now = base + PRUNE_INTERVAL + Duration::from_millis(1);
+        let trigger = Packet {
+            protocol: IpProtocol::Tcp,
+            source: IpAddr::from([192, 168, 1, 10]),
+            destination: IpAddr::from([93, 184, 216, 35]),
+            source_port: Some(50_000),
+            destination_port: Some(443),
+            direction: TrafficDirection::Upload,
+            byte_len: 0,
+            payload: b"",
+        };
+        attributor.attribute(&trigger, trigger_now);
+
+        assert_eq!(
+            attributor.pending_payloads.len(),
+            MAX_PENDING_PAYLOAD_ENTRIES
+        );
+        assert_eq!(attributor.pending_payload_cap_hits, 1_000);
+
+        for i in 0..1_000u16 {
+            let key = ConnectionKey {
+                protocol: IpProtocol::Tcp,
+                local_addr: IpAddr::from([192, 168, 1, 10]),
+                local_port: 40_000 + i,
+                remote_addr: IpAddr::from([93, 184, 216, 34]),
+                remote_port: 443,
+            };
+            assert!(
+                !attributor.pending_payloads.contains_key(&key),
+                "oldest pending payload {i} should be evicted"
+            );
+        }
+    }
+
+    #[test]
+    fn evict_oldest_entries_is_a_noop_when_under_target() {
+        let mut map: HashMap<u32, Instant> = HashMap::new();
+        let base = Instant::now();
+        for i in 0..10u32 {
+            map.insert(i, base + Duration::from_millis(u64::from(i)));
+        }
+        evict_oldest_entries(&mut map, 50, |seen_at| *seen_at);
+        assert_eq!(map.len(), 10);
+    }
 
     #[test]
     fn parses_http_host_header() {

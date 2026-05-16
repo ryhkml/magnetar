@@ -21,6 +21,7 @@ serde_json = "1.0.145"
 overflow-checks = true
 panic = "abort"
 lto = "thin"
+strip = "symbols"
 
 [package.metadata.deb]
 section = "net"

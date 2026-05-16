@@ -1,6 +1,6 @@
 use crate::attribution::{AttributionSource, Attributor, Endpoint, EndpointKind};
 use crate::capture::CaptureStatus;
-use crate::packet::{ConnectionKey, IpProtocol, Packet, TrafficDirection};
+use crate::packet::{IpProtocol, Packet, TrafficDirection};
 use crate::storage::Storage;
 use crate::watchlist::{
     Label, MatchedLabel, RuleDirection, WatchlistEngine, WatchlistRuleSnapshot,
@@ -14,12 +14,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const RATE_WINDOW: Duration = Duration::from_secs(5);
 const RATE_BUCKET_COUNT: usize = 5;
-const CONNECTION_ENDPOINT_TTL: Duration = Duration::from_secs(120);
-const CONNECTION_ENDPOINT_PRUNE_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_METADATA_EVENTS: usize = 64;
 const MAX_PREVIEW_PATH_CHARS: usize = 80;
 const MAX_COUNTERS: usize = 50_000;
-const MAX_CONNECTION_ENDPOINTS: usize = 50_000;
 const MAX_RATE_COUNTERS: usize = 50_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,11 +101,9 @@ impl FlowFilter {
 pub struct Tracker {
     attributor: Attributor,
     counters: HashMap<Endpoint, Counter>,
-    connection_endpoints: HashMap<ConnectionKey, TrackerConnectionEntry>,
     rate_counters: HashMap<Endpoint, RateCounter>,
     metadata_events: VecDeque<PayloadMetadataEvent>,
     rate_started: Instant,
-    last_connection_prune: Instant,
     watchlist: Arc<WatchlistEngine>,
     show_hidden: bool,
     watchlist_filter: WatchlistFilter,
@@ -127,12 +122,6 @@ struct Counter {
     watchlist_label: Option<MatchedLabel>,
     watchlist_label_in: Option<MatchedLabel>,
     watchlist_label_out: Option<MatchedLabel>,
-}
-
-#[derive(Debug, Clone)]
-struct TrackerConnectionEntry {
-    endpoint: Endpoint,
-    seen_at: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -299,11 +288,9 @@ impl Tracker {
         Self {
             attributor: Attributor::default(),
             counters: HashMap::new(),
-            connection_endpoints: HashMap::new(),
             rate_counters: HashMap::new(),
             metadata_events: VecDeque::new(),
             rate_started: now,
-            last_connection_prune: now,
             watchlist,
             show_hidden,
             watchlist_filter: WatchlistFilter::Default,
@@ -317,23 +304,15 @@ impl Tracker {
     }
 
     pub fn record_packet_at(&mut self, packet: &Packet<'_>, now: Instant, wall_time: SystemTime) {
-        self.prune_connection_endpoints(now);
+        let previous = packet
+            .connection_key()
+            .and_then(|key| self.attributor.previous_endpoint_for(&key));
         let endpoint = self.attributor.attribute(packet, now);
         self.prepare_counter_slot(&endpoint);
-        if let Some(key) = packet.connection_key() {
-            if let Some(previous) = self.connection_endpoints.get(&key).cloned()
-                && previous.endpoint != endpoint
-            {
-                self.migrate_endpoint(&previous.endpoint, &endpoint);
-            }
-            self.connection_endpoints.insert(
-                key,
-                TrackerConnectionEntry {
-                    endpoint: endpoint.clone(),
-                    seen_at: now,
-                },
-            );
-            self.cap_connection_endpoints();
+        if let Some(previous) = previous
+            && previous != endpoint
+        {
+            self.migrate_endpoint(&previous, &endpoint);
         }
 
         let watchlist = &self.watchlist;
@@ -351,20 +330,6 @@ impl Tracker {
         self.record_rate(&endpoint, packet.direction, packet.byte_len, now);
         self.cap_rate_counters();
         self.record_metadata(packet, &endpoint, wall_time);
-    }
-
-    fn prune_connection_endpoints(&mut self, now: Instant) {
-        if now.saturating_duration_since(self.last_connection_prune)
-            < CONNECTION_ENDPOINT_PRUNE_INTERVAL
-        {
-            return;
-        }
-
-        self.connection_endpoints.retain(|_, entry| {
-            now.saturating_duration_since(entry.seen_at) <= CONNECTION_ENDPOINT_TTL
-        });
-        self.cap_connection_endpoints();
-        self.last_connection_prune = now;
     }
 
     fn migrate_endpoint(&mut self, from: &Endpoint, to: &Endpoint) {
@@ -437,7 +402,6 @@ impl Tracker {
     }
 
     pub fn rows(&mut self, now: Instant) -> Vec<TrafficRow> {
-        self.prune_connection_endpoints(now);
         let endpoints = self.collect_endpoint_snapshots(now);
 
         rows_from_endpoint_snapshots(
@@ -450,7 +414,6 @@ impl Tracker {
     }
 
     pub fn live_snapshot(&mut self, now: Instant, capture_status: CaptureStatus) -> LiveSnapshot {
-        self.prune_connection_endpoints(now);
         let endpoints = self.collect_endpoint_snapshots(now);
 
         LiveSnapshot {
@@ -620,32 +583,17 @@ impl Tracker {
 
         self.counters.remove(&endpoint);
         self.rate_counters.remove(&endpoint);
-        self.connection_endpoints
-            .retain(|_, entry| entry.endpoint != endpoint);
+        self.attributor.forget_connections_for_endpoint(&endpoint);
         true
     }
 
-    fn cap_connection_endpoints(&mut self) {
-        while self.connection_endpoints.len() > MAX_CONNECTION_ENDPOINTS {
-            let Some(key) = self
-                .connection_endpoints
-                .iter()
-                .min_by_key(|(_, entry)| entry.seen_at)
-                .map(|(key, _)| key.clone())
-            else {
-                return;
-            };
-            self.connection_endpoints.remove(&key);
-        }
-    }
-
     fn cap_rate_counters(&mut self) {
-        self.rate_counters
-            .retain(|endpoint, _| self.counters.contains_key(endpoint));
-        while self.rate_counters.len() > MAX_RATE_COUNTERS {
-            let Some(endpoint) = self.rate_counters.keys().next().cloned() else {
-                return;
-            };
+        if self.rate_counters.len() <= MAX_RATE_COUNTERS {
+            return;
+        }
+        let excess = self.rate_counters.len() - MAX_RATE_COUNTERS;
+        let victims: Vec<Endpoint> = self.rate_counters.keys().take(excess).cloned().collect();
+        for endpoint in victims {
             self.rate_counters.remove(&endpoint);
         }
     }
@@ -1769,37 +1717,32 @@ mod tests {
     }
 
     #[test]
-    fn prunes_stale_connection_endpoint_cache_entries() {
+    fn rate_counters_stay_subset_of_counters_under_load() {
         let start = Instant::now();
         let mut tracker = Tracker::new(true);
-        tracker.last_connection_prune = start;
-        let first = packet(
-            TrafficDirection::Upload,
-            [192, 168, 1, 10],
-            49152,
-            [93, 184, 216, 34],
-            443,
-            b"",
-        );
-        let second = packet(
-            TrafficDirection::Upload,
-            [192, 168, 1, 10],
-            49153,
-            [93, 184, 216, 35],
-            443,
-            b"",
-        );
+        tracker.rate_started = start;
 
-        tracker.record_packet_at(&first, start, UNIX_EPOCH);
-        assert_eq!(tracker.connection_endpoints.len(), 1);
+        for i in 0u16..2_000 {
+            let b = i.to_be_bytes();
+            let pkt = packet(
+                TrafficDirection::Download,
+                [10, 0, b[0], b[1]],
+                40_000 + (i % 1024),
+                [192, 168, b[0], b[1]],
+                443,
+                b"abcd",
+            );
+            tracker.record_packet_at(&pkt, start, UNIX_EPOCH + Duration::from_secs(u64::from(i)));
+        }
 
-        tracker.record_packet_at(
-            &second,
-            start + CONNECTION_ENDPOINT_TTL + CONNECTION_ENDPOINT_PRUNE_INTERVAL,
-            UNIX_EPOCH + Duration::from_secs(1),
-        );
-
-        assert_eq!(tracker.connection_endpoints.len(), 1);
+        assert!(!tracker.rate_counters.is_empty());
+        for endpoint in tracker.rate_counters.keys() {
+            assert!(
+                tracker.counters.contains_key(endpoint),
+                "orphan rate_counter entry: {endpoint:?}",
+            );
+        }
+        assert!(tracker.rate_counters.len() <= MAX_RATE_COUNTERS);
     }
 
     #[test]

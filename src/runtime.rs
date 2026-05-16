@@ -48,11 +48,6 @@ impl CaptureRuntime {
         })
     }
 
-    pub fn tick(&mut self) -> Result<bool, Box<dyn std::error::Error>> {
-        self.run_periodics()?;
-        Ok(self.drain_packets()?)
-    }
-
     pub fn run_periodics(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         if self.last_interface_refresh.elapsed() >= INTERFACE_REFRESH_INTERVAL {
             refresh_capture(&mut self.capture)?;
