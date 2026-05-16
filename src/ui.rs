@@ -199,7 +199,7 @@ impl Ui {
             )
             .header(
                 Row::new([
-                    "Domain",
+                    "Endpoint",
                     "Down/s",
                     "Up/s",
                     "Downloaded",
