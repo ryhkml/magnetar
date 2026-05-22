@@ -2,7 +2,7 @@ use crate::attribution::Endpoint;
 use crate::packet::TrafficDirection;
 use crate::watchlist::Label;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub const ANALYSIS_WINDOW_SECONDS: i64 = 300;
 pub const BUCKETS_PER_WINDOW: usize = 5;
@@ -173,6 +173,36 @@ pub trait AnomalyHistory {
     fn baseline_samples(&self, key: &AnomalyKey) -> Vec<u64>;
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct InMemoryHistory {
+    first_seen: HashSet<AnomalyKey>,
+    samples: HashMap<AnomalyKey, Vec<u64>>,
+}
+
+impl InMemoryHistory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn mark_first_seen(&mut self, key: AnomalyKey) {
+        self.first_seen.insert(key);
+    }
+
+    pub fn set_samples(&mut self, key: AnomalyKey, samples: Vec<u64>) {
+        self.samples.insert(key, samples);
+    }
+}
+
+impl AnomalyHistory for InMemoryHistory {
+    fn is_first_seen(&self, key: &AnomalyKey) -> bool {
+        self.first_seen.contains(key)
+    }
+
+    fn baseline_samples(&self, key: &AnomalyKey) -> Vec<u64> {
+        self.samples.get(key).cloned().unwrap_or_default()
+    }
+}
+
 pub fn detect_anomalies<L>(
     current: &[AnomalyObservation],
     history: &dyn AnomalyHistory,
@@ -310,7 +340,6 @@ mod tests {
     use super::*;
     use crate::attribution::{AttributionSource, EndpointKind};
     use crate::packet::IpProtocol;
-    use std::collections::HashMap;
 
     fn sample_endpoint() -> Endpoint {
         Endpoint {
@@ -330,31 +359,16 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
-    struct MockHistory {
-        first_seen: HashSet<AnomalyKey>,
-        samples: HashMap<AnomalyKey, Vec<u64>>,
+    fn history_with_first_seen(key: AnomalyKey) -> InMemoryHistory {
+        let mut h = InMemoryHistory::new();
+        h.mark_first_seen(key);
+        h
     }
 
-    impl MockHistory {
-        fn with_first_seen(mut self, key: AnomalyKey) -> Self {
-            self.first_seen.insert(key);
-            self
-        }
-
-        fn with_samples(mut self, key: AnomalyKey, samples: Vec<u64>) -> Self {
-            self.samples.insert(key, samples);
-            self
-        }
-    }
-
-    impl AnomalyHistory for MockHistory {
-        fn is_first_seen(&self, key: &AnomalyKey) -> bool {
-            self.first_seen.contains(key)
-        }
-        fn baseline_samples(&self, key: &AnomalyKey) -> Vec<u64> {
-            self.samples.get(key).cloned().unwrap_or_default()
-        }
+    fn history_with_samples(key: AnomalyKey, samples: Vec<u64>) -> InMemoryHistory {
+        let mut h = InMemoryHistory::new();
+        h.set_samples(key, samples);
+        h
     }
 
     fn no_watchlist() -> impl Fn(&Endpoint) -> Option<Label> {
@@ -535,7 +549,7 @@ mod tests {
     #[test]
     fn first_seen_emitted_for_new_endpoint() {
         let key = AnomalyKey::new(sample_endpoint(), TrafficDirection::Download);
-        let history = MockHistory::default().with_first_seen(key.clone());
+        let history = history_with_first_seen(key.clone());
         let obs = AnomalyObservation {
             key: key.clone(),
             window_start: 0,
@@ -552,7 +566,7 @@ mod tests {
     #[test]
     fn first_seen_skipped_for_existing_endpoint() {
         let key = AnomalyKey::new(sample_endpoint(), TrafficDirection::Download);
-        let history = MockHistory::default();
+        let history = InMemoryHistory::new();
         let obs = AnomalyObservation {
             key,
             window_start: 0,
@@ -565,7 +579,7 @@ mod tests {
     #[test]
     fn spike_skipped_without_baseline_samples() {
         let key = AnomalyKey::new(sample_endpoint(), TrafficDirection::Download);
-        let history = MockHistory::default();
+        let history = InMemoryHistory::new();
         let obs = AnomalyObservation {
             key,
             window_start: 0,
@@ -578,7 +592,7 @@ mod tests {
     #[test]
     fn spike_skipped_with_insufficient_samples() {
         let key = AnomalyKey::new(sample_endpoint(), TrafficDirection::Download);
-        let history = MockHistory::default().with_samples(
+        let history = history_with_samples(
             key.clone(),
             varied_samples(1024, 100, (SPIKE_MIN_SAMPLES - 1) as usize),
         );
@@ -594,7 +608,7 @@ mod tests {
     #[test]
     fn spike_skipped_below_min_bytes() {
         let key = AnomalyKey::new(sample_endpoint(), TrafficDirection::Download);
-        let history = MockHistory::default().with_samples(key.clone(), varied_samples(100, 10, 20));
+        let history = history_with_samples(key.clone(), varied_samples(100, 10, 20));
         let obs = AnomalyObservation {
             key,
             window_start: 0,
@@ -608,8 +622,7 @@ mod tests {
     fn spike_skipped_below_ratio() {
         let key = AnomalyKey::new(sample_endpoint(), TrafficDirection::Download);
         let baseline = 200 * 1024;
-        let history = MockHistory::default()
-            .with_samples(key.clone(), varied_samples(baseline, 10 * 1024, 20));
+        let history = history_with_samples(key.clone(), varied_samples(baseline, 10 * 1024, 20));
         let obs = AnomalyObservation {
             key,
             window_start: 0,
@@ -623,8 +636,7 @@ mod tests {
     fn spike_skipped_below_mad_score() {
         let key = AnomalyKey::new(sample_endpoint(), TrafficDirection::Download);
         let baseline = 100 * 1024;
-        let history = MockHistory::default()
-            .with_samples(key.clone(), varied_samples(baseline, 80 * 1024, 20));
+        let history = history_with_samples(key.clone(), varied_samples(baseline, 80 * 1024, 20));
         let obs = AnomalyObservation {
             key,
             window_start: 0,
@@ -638,8 +650,7 @@ mod tests {
     fn spike_skipped_when_mad_is_zero() {
         let key = AnomalyKey::new(sample_endpoint(), TrafficDirection::Download);
         let baseline = 200 * 1024;
-        let history =
-            MockHistory::default().with_samples(key.clone(), stable_samples(baseline, 20));
+        let history = history_with_samples(key.clone(), stable_samples(baseline, 20));
         let obs = AnomalyObservation {
             key,
             window_start: 0,
@@ -653,8 +664,7 @@ mod tests {
     fn spike_emitted_when_all_thresholds_met() {
         let key = AnomalyKey::new(sample_endpoint(), TrafficDirection::Download);
         let baseline = 200 * 1024;
-        let history =
-            MockHistory::default().with_samples(key.clone(), varied_samples(baseline, 2_000, 20));
+        let history = history_with_samples(key.clone(), varied_samples(baseline, 2_000, 20));
         let obs = AnomalyObservation {
             key,
             window_start: 0,
@@ -676,9 +686,9 @@ mod tests {
         let down_key = AnomalyKey::new(endpoint.clone(), TrafficDirection::Download);
         let up_key = AnomalyKey::new(endpoint, TrafficDirection::Upload);
         let baseline = 200 * 1024;
-        let history = MockHistory::default()
-            .with_samples(down_key.clone(), varied_samples(baseline, 2_000, 20))
-            .with_samples(up_key.clone(), stable_samples(baseline, 20));
+        let mut history = InMemoryHistory::new();
+        history.set_samples(down_key.clone(), varied_samples(baseline, 2_000, 20));
+        history.set_samples(up_key.clone(), stable_samples(baseline, 20));
         let obs = vec![
             AnomalyObservation {
                 key: down_key.clone(),
@@ -703,9 +713,9 @@ mod tests {
         let tcp_key = AnomalyKey::new(tcp, TrafficDirection::Download);
         let udp_key = AnomalyKey::new(udp, TrafficDirection::Download);
         let baseline = 200 * 1024;
-        let history = MockHistory::default()
-            .with_samples(tcp_key.clone(), varied_samples(baseline, 2_000, 20))
-            .with_samples(udp_key.clone(), stable_samples(baseline, 20));
+        let mut history = InMemoryHistory::new();
+        history.set_samples(tcp_key.clone(), varied_samples(baseline, 2_000, 20));
+        history.set_samples(udp_key.clone(), stable_samples(baseline, 20));
         let obs = vec![
             AnomalyObservation {
                 key: tcp_key.clone(),
@@ -726,7 +736,7 @@ mod tests {
     #[test]
     fn duplicate_observation_in_same_window_does_not_emit_twice() {
         let key = AnomalyKey::new(sample_endpoint(), TrafficDirection::Download);
-        let history = MockHistory::default().with_first_seen(key.clone());
+        let history = history_with_first_seen(key.clone());
         let obs = AnomalyObservation {
             key,
             window_start: 0,
@@ -739,7 +749,7 @@ mod tests {
     #[test]
     fn watched_label_raises_first_seen_severity_to_warning() {
         let key = AnomalyKey::new(sample_endpoint(), TrafficDirection::Download);
-        let history = MockHistory::default().with_first_seen(key.clone());
+        let history = history_with_first_seen(key.clone());
         let obs = AnomalyObservation {
             key,
             window_start: 0,
@@ -754,8 +764,7 @@ mod tests {
     fn trusted_label_lowers_spike_severity() {
         let key = AnomalyKey::new(sample_endpoint(), TrafficDirection::Download);
         let baseline = 200 * 1024;
-        let history =
-            MockHistory::default().with_samples(key.clone(), varied_samples(baseline, 2_000, 20));
+        let history = history_with_samples(key.clone(), varied_samples(baseline, 2_000, 20));
         let obs = AnomalyObservation {
             key,
             window_start: 0,

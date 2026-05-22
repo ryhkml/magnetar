@@ -1,6 +1,10 @@
-use crate::attribution::{AttributionSource, EndpointKind};
+use crate::anomaly::{
+    ANALYSIS_WINDOW_SECONDS, AnomalyAlert, AnomalyKey, AnomalyObservation, AnomalyReason,
+    AnomalySeverity, InMemoryHistory,
+};
+use crate::attribution::{AttributionSource, Endpoint, EndpointKind};
 use crate::format::format_bytes;
-use crate::packet::IpProtocol;
+use crate::packet::{IpProtocol, TrafficDirection};
 use crate::tracker::{TrafficSnapshot, canonical_domain_group, ip_child_name, ip_group_name};
 use crate::watchlist::{
     Label, Rule, RuleDirection, RuleTarget, WatchlistEngine, parse_protocol_storage,
@@ -14,6 +18,7 @@ use std::{fs, io};
 
 const BUCKET_SECONDS: i64 = 60;
 const RETENTION_MONTHS: i64 = 13;
+const MAX_BASELINE_WINDOWS: usize = 288;
 
 pub struct Storage {
     conn: Connection,
@@ -106,11 +111,18 @@ impl Storage {
     }
 
     pub fn prune(&self) -> rusqlite::Result<()> {
+        let cutoff = format!("-{RETENTION_MONTHS} months");
         self.conn.execute(
             "DELETE FROM traffic_buckets
             WHERE strftime('%Y-%m', bucket_start, 'unixepoch', 'localtime')
                 < strftime('%Y-%m', 'now', 'localtime', ?1)",
-            params![format!("-{RETENTION_MONTHS} months")],
+            params![cutoff],
+        )?;
+        self.conn.execute(
+            "DELETE FROM anomaly_alerts
+            WHERE strftime('%Y-%m', observed_at, 'unixepoch', 'localtime')
+                < strftime('%Y-%m', 'now', 'localtime', ?1)",
+            params![cutoff],
         )?;
         Ok(())
     }
@@ -378,7 +390,35 @@ impl Storage {
                 direction TEXT,
                 created_at INTEGER NOT NULL,
                 UNIQUE(target_kind, target_value, protocol, direction)
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS anomaly_alerts (
+                window_start INTEGER NOT NULL,
+                endpoint_kind TEXT NOT NULL,
+                endpoint TEXT NOT NULL,
+                attribution_source TEXT NOT NULL,
+                protocol TEXT NOT NULL,
+                direction TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                score INTEGER NOT NULL,
+                current_bytes INTEGER NOT NULL,
+                baseline_bytes INTEGER,
+                baseline_samples INTEGER,
+                ratio REAL,
+                mad_score REAL,
+                observed_at INTEGER NOT NULL,
+                PRIMARY KEY (
+                    window_start,
+                    endpoint_kind,
+                    endpoint,
+                    attribution_source,
+                    protocol,
+                    direction,
+                    reason
+                )
+            );
+            CREATE INDEX IF NOT EXISTS idx_anomaly_alerts_observed_at
+                ON anomaly_alerts(observed_at);",
         )?;
         self.migrate_watchlist_direction()
     }
@@ -525,6 +565,167 @@ impl Storage {
             })
         })?;
         rows.collect()
+    }
+
+    pub fn insert_anomaly_alerts(&mut self, alerts: &[AnomalyAlert]) -> rusqlite::Result<()> {
+        if alerts.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        for alert in alerts {
+            tx.execute(
+                "INSERT INTO anomaly_alerts (
+                    window_start, endpoint_kind, endpoint, attribution_source, protocol,
+                    direction, reason, severity, score, current_bytes,
+                    baseline_bytes, baseline_samples, ratio, mad_score, observed_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                ON CONFLICT(window_start, endpoint_kind, endpoint, attribution_source, protocol, direction, reason)
+                DO UPDATE SET
+                    severity = excluded.severity,
+                    score = excluded.score,
+                    baseline_bytes = excluded.baseline_bytes,
+                    baseline_samples = excluded.baseline_samples,
+                    ratio = excluded.ratio,
+                    mad_score = excluded.mad_score,
+                    current_bytes = MAX(current_bytes, excluded.current_bytes),
+                    observed_at = MAX(observed_at, excluded.observed_at)",
+                params![
+                    alert.window_start,
+                    endpoint_kind(alert.key.endpoint.kind),
+                    alert.key.endpoint.name,
+                    attribution_source(alert.key.endpoint.source),
+                    protocol(alert.key.endpoint.protocol),
+                    direction_storage_key(alert.key.direction),
+                    alert.reason.storage_key(),
+                    alert.severity.storage_key(),
+                    alert.score as i64,
+                    alert.current_bytes as i64,
+                    alert.baseline_bytes.map(|b| b as i64),
+                    alert.baseline_samples.map(|s| s as i64),
+                    alert.ratio,
+                    alert.mad_score,
+                    alert.observed_at,
+                ],
+            )?;
+        }
+        tx.commit()
+    }
+
+    pub fn endpoint_has_history_before(
+        &self,
+        key: &AnomalyKey,
+        window_start: i64,
+    ) -> rusqlite::Result<bool> {
+        let endpoint = &key.endpoint;
+        self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM traffic_buckets
+                WHERE endpoint_kind = ?1
+                  AND endpoint = ?2
+                  AND attribution_source = ?3
+                  AND protocol = ?4
+                  AND bucket_start < ?5
+            )",
+            params![
+                endpoint_kind(endpoint.kind),
+                endpoint.name,
+                attribution_source(endpoint.source),
+                protocol(endpoint.protocol),
+                window_start,
+            ],
+            |row| row.get::<_, i64>(0).map(|v| v != 0),
+        )
+    }
+
+    pub fn baseline_samples(
+        &self,
+        key: &AnomalyKey,
+        window_start: i64,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<u64>> {
+        let endpoint = &key.endpoint;
+        let bytes_column = match key.direction {
+            TrafficDirection::Download => "download_bytes",
+            TrafficDirection::Upload => "upload_bytes",
+        };
+        let sql = format!(
+            "SELECT SUM({bytes_column}) AS window_bytes
+             FROM traffic_buckets
+             WHERE endpoint_kind = ?1
+               AND endpoint = ?2
+               AND attribution_source = ?3
+               AND protocol = ?4
+               AND bucket_start < ?5
+             GROUP BY bucket_start / {ANALYSIS_WINDOW_SECONDS}
+             HAVING window_bytes > 0
+             ORDER BY bucket_start / {ANALYSIS_WINDOW_SECONDS} DESC
+             LIMIT ?6"
+        );
+        let limit = limit.min(MAX_BASELINE_WINDOWS) as i64;
+        let mut statement = self.conn.prepare(&sql)?;
+        let rows = statement.query_map(
+            params![
+                endpoint_kind(endpoint.kind),
+                endpoint.name,
+                attribution_source(endpoint.source),
+                protocol(endpoint.protocol),
+                window_start,
+                limit,
+            ],
+            |row| row.get::<_, i64>(0).map(non_negative_bytes),
+        )?;
+        rows.collect()
+    }
+
+    pub fn load_recent_alerts(&self, since: SystemTime) -> rusqlite::Result<Vec<AnomalyAlert>> {
+        let mut statement = self.conn.prepare(
+            "SELECT
+                window_start, endpoint_kind, endpoint, attribution_source, protocol,
+                direction, reason, severity, score, current_bytes,
+                baseline_bytes, baseline_samples, ratio, mad_score, observed_at
+             FROM anomaly_alerts
+             WHERE observed_at >= ?1
+             ORDER BY observed_at DESC",
+        )?;
+        let rows = statement.query_map(params![epoch_seconds(since)], map_anomaly_alert)?;
+        rows.collect()
+    }
+
+    pub fn load_current_month_alerts(&self) -> rusqlite::Result<Vec<AnomalyAlert>> {
+        let mut statement = self.conn.prepare(
+            "SELECT
+                window_start, endpoint_kind, endpoint, attribution_source, protocol,
+                direction, reason, severity, score, current_bytes,
+                baseline_bytes, baseline_samples, ratio, mad_score, observed_at
+             FROM anomaly_alerts
+             WHERE strftime('%Y-%m', observed_at, 'unixepoch', 'localtime')
+                 = strftime('%Y-%m', 'now', 'localtime')
+             ORDER BY observed_at DESC",
+        )?;
+        let rows = statement.query_map([], map_anomaly_alert)?;
+        rows.collect()
+    }
+
+    pub fn collect_anomaly_history(
+        &self,
+        observations: &[AnomalyObservation],
+        limit: usize,
+    ) -> rusqlite::Result<InMemoryHistory> {
+        let mut history = InMemoryHistory::new();
+        let mut seen = std::collections::HashSet::<AnomalyKey>::new();
+        for obs in observations {
+            if !seen.insert(obs.key.clone()) {
+                continue;
+            }
+            if !self.endpoint_has_history_before(&obs.key, obs.window_start)? {
+                history.mark_first_seen(obs.key.clone());
+            }
+            let samples = self.baseline_samples(&obs.key, obs.window_start, limit)?;
+            if !samples.is_empty() {
+                history.set_samples(obs.key.clone(), samples);
+            }
+        }
+        Ok(history)
     }
 
     fn migrate_watchlist_direction(&self) -> rusqlite::Result<()> {
@@ -1182,6 +1383,58 @@ fn parse_attribution_source(value: &str) -> AttributionSource {
     AttributionSource::from_storage_key(value)
 }
 
+fn direction_storage_key(direction: TrafficDirection) -> &'static str {
+    match direction {
+        TrafficDirection::Download => "in",
+        TrafficDirection::Upload => "out",
+    }
+}
+
+fn parse_direction(value: &str) -> TrafficDirection {
+    match value {
+        "out" => TrafficDirection::Upload,
+        _ => TrafficDirection::Download,
+    }
+}
+
+fn map_anomaly_alert(row: &Row<'_>) -> rusqlite::Result<AnomalyAlert> {
+    let window_start: i64 = row.get(0)?;
+    let endpoint = Endpoint {
+        kind: parse_endpoint_kind(row.get::<_, String>(1)?.as_str()),
+        name: row.get(2)?,
+        source: parse_attribution_source(row.get::<_, String>(3)?.as_str()),
+        protocol: parse_protocol(row.get::<_, String>(4)?.as_str()),
+    };
+    let direction = parse_direction(row.get::<_, String>(5)?.as_str());
+    let reason = AnomalyReason::from_storage_key(row.get::<_, String>(6)?.as_str())
+        .unwrap_or(AnomalyReason::FirstSeen);
+    let severity = AnomalySeverity::from_storage_key(row.get::<_, String>(7)?.as_str())
+        .unwrap_or(AnomalySeverity::Info);
+    let score: i64 = row.get(8)?;
+    let current_bytes: i64 = row.get(9)?;
+    let baseline_bytes: Option<i64> = row.get(10)?;
+    let baseline_samples: Option<i64> = row.get(11)?;
+    let ratio: Option<f64> = row.get(12)?;
+    let mad_score: Option<f64> = row.get(13)?;
+    let observed_at: i64 = row.get(14)?;
+    Ok(AnomalyAlert {
+        key: AnomalyKey {
+            endpoint,
+            direction,
+        },
+        window_start,
+        reason,
+        severity,
+        score: score.max(0) as u32,
+        current_bytes: non_negative_bytes(current_bytes),
+        baseline_bytes: baseline_bytes.map(non_negative_bytes),
+        baseline_samples: baseline_samples.map(|s| s.max(0) as u32),
+        ratio,
+        mad_score,
+        observed_at,
+    })
+}
+
 fn parse_protocol(value: &str) -> IpProtocol {
     match value {
         "tcp" => IpProtocol::Tcp,
@@ -1219,6 +1472,7 @@ fn table_has_column(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::anomaly::AnomalyHistory;
     use crate::attribution::{Endpoint, EndpointKind};
     use crate::tracker::TrafficSnapshot;
 
@@ -1518,6 +1772,310 @@ mod tests {
                 .iter()
                 .any(|rule| rule.direction == Some(RuleDirection::Out))
         );
+    }
+
+    fn sample_endpoint() -> Endpoint {
+        Endpoint {
+            kind: EndpointKind::Domain,
+            name: "example.com".to_string(),
+            source: AttributionSource::TlsSni,
+            protocol: IpProtocol::Tcp,
+        }
+    }
+
+    fn insert_bucket(
+        storage: &Storage,
+        endpoint: &Endpoint,
+        bucket_start: i64,
+        download_bytes: i64,
+        upload_bytes: i64,
+    ) {
+        storage
+            .conn
+            .execute(
+                "INSERT INTO traffic_buckets (
+                    bucket_start, endpoint_kind, endpoint, attribution_source, protocol,
+                    download_bytes, upload_bytes, first_seen, last_seen
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?1, ?1)",
+                params![
+                    bucket_start,
+                    endpoint_kind(endpoint.kind),
+                    endpoint.name,
+                    attribution_source(endpoint.source),
+                    protocol(endpoint.protocol),
+                    download_bytes,
+                    upload_bytes,
+                ],
+            )
+            .unwrap();
+    }
+
+    fn alert_fixture(window_start: i64, observed_at: i64, score: u32) -> AnomalyAlert {
+        AnomalyAlert {
+            key: AnomalyKey::new(sample_endpoint(), TrafficDirection::Download),
+            window_start,
+            reason: AnomalyReason::VolumeSpike,
+            severity: AnomalySeverity::from_score(score),
+            score,
+            current_bytes: 5_000_000,
+            baseline_bytes: Some(500_000),
+            baseline_samples: Some(18),
+            ratio: Some(10.0),
+            mad_score: Some(7.5),
+            observed_at,
+        }
+    }
+
+    #[test]
+    fn migrate_creates_anomaly_alerts_table() {
+        let storage = Storage {
+            conn: Connection::open_in_memory().unwrap(),
+            reports_dir: temp_reports_dir("anomaly-migrate"),
+        };
+        storage.migrate().unwrap();
+
+        let count: i64 = storage
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name = 'anomaly_alerts'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        let index_count: i64 = storage
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_anomaly_alerts_observed_at'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(index_count, 1);
+    }
+
+    #[test]
+    fn insert_anomaly_alerts_upserts_on_conflict() {
+        let mut storage = Storage {
+            conn: Connection::open_in_memory().unwrap(),
+            reports_dir: temp_reports_dir("anomaly-upsert"),
+        };
+        storage.migrate().unwrap();
+
+        let first = alert_fixture(300, 320, 55);
+        let mut second = alert_fixture(300, 360, 90);
+        second.current_bytes = 8_000_000;
+        let mut third = alert_fixture(300, 350, 70);
+        third.current_bytes = 1_000_000;
+
+        storage.insert_anomaly_alerts(&[first]).unwrap();
+        storage.insert_anomaly_alerts(&[second]).unwrap();
+        storage.insert_anomaly_alerts(&[third]).unwrap();
+
+        let count: i64 = storage
+            .conn
+            .query_row("SELECT COUNT(*) FROM anomaly_alerts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+
+        let (current_bytes, observed_at, score): (i64, i64, i64) = storage
+            .conn
+            .query_row(
+                "SELECT current_bytes, observed_at, score FROM anomaly_alerts",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(current_bytes, 8_000_000);
+        assert_eq!(observed_at, 360);
+        assert_eq!(score, 70);
+    }
+
+    #[test]
+    fn baseline_samples_aggregates_into_five_minute_windows() {
+        let storage = Storage {
+            conn: Connection::open_in_memory().unwrap(),
+            reports_dir: temp_reports_dir("anomaly-baseline"),
+        };
+        storage.migrate().unwrap();
+        let endpoint = sample_endpoint();
+
+        for window in 0..6_i64 {
+            let base = window * ANALYSIS_WINDOW_SECONDS;
+            for offset in 0..5_i64 {
+                insert_bucket(&storage, &endpoint, base + offset * 60, 1_000, 2_000);
+            }
+        }
+
+        let key = AnomalyKey::new(endpoint, TrafficDirection::Download);
+        let samples = storage
+            .baseline_samples(&key, 6 * ANALYSIS_WINDOW_SECONDS, 24)
+            .unwrap();
+        assert_eq!(samples, vec![5_000; 6]);
+    }
+
+    #[test]
+    fn baseline_samples_filters_by_direction() {
+        let storage = Storage {
+            conn: Connection::open_in_memory().unwrap(),
+            reports_dir: temp_reports_dir("anomaly-baseline-direction"),
+        };
+        storage.migrate().unwrap();
+        let endpoint = sample_endpoint();
+        for window in 0..3_i64 {
+            insert_bucket(
+                &storage,
+                &endpoint,
+                window * ANALYSIS_WINDOW_SECONDS,
+                7_000,
+                11_000,
+            );
+        }
+        let down_key = AnomalyKey::new(endpoint.clone(), TrafficDirection::Download);
+        let up_key = AnomalyKey::new(endpoint, TrafficDirection::Upload);
+
+        let down = storage
+            .baseline_samples(&down_key, 3 * ANALYSIS_WINDOW_SECONDS, 24)
+            .unwrap();
+        let up = storage
+            .baseline_samples(&up_key, 3 * ANALYSIS_WINDOW_SECONDS, 24)
+            .unwrap();
+        assert_eq!(down, vec![7_000, 7_000, 7_000]);
+        assert_eq!(up, vec![11_000, 11_000, 11_000]);
+    }
+
+    #[test]
+    fn baseline_samples_excludes_current_window() {
+        let storage = Storage {
+            conn: Connection::open_in_memory().unwrap(),
+            reports_dir: temp_reports_dir("anomaly-baseline-exclude"),
+        };
+        storage.migrate().unwrap();
+        let endpoint = sample_endpoint();
+        for window in 0..4_i64 {
+            insert_bucket(
+                &storage,
+                &endpoint,
+                window * ANALYSIS_WINDOW_SECONDS,
+                1_000,
+                0,
+            );
+        }
+        let key = AnomalyKey::new(endpoint, TrafficDirection::Download);
+
+        let samples = storage
+            .baseline_samples(&key, 3 * ANALYSIS_WINDOW_SECONDS, 24)
+            .unwrap();
+        assert_eq!(samples.len(), 3);
+    }
+
+    #[test]
+    fn endpoint_has_history_before_detects_new_endpoint() {
+        let storage = Storage {
+            conn: Connection::open_in_memory().unwrap(),
+            reports_dir: temp_reports_dir("anomaly-history-flag"),
+        };
+        storage.migrate().unwrap();
+        let endpoint = sample_endpoint();
+        let key = AnomalyKey::new(endpoint.clone(), TrafficDirection::Download);
+
+        assert!(!storage.endpoint_has_history_before(&key, 600).unwrap());
+        insert_bucket(&storage, &endpoint, 60, 100, 0);
+        assert!(storage.endpoint_has_history_before(&key, 600).unwrap());
+        assert!(!storage.endpoint_has_history_before(&key, 60).unwrap());
+    }
+
+    #[test]
+    fn load_recent_alerts_orders_by_observed_at_desc() {
+        let mut storage = Storage {
+            conn: Connection::open_in_memory().unwrap(),
+            reports_dir: temp_reports_dir("anomaly-load-recent"),
+        };
+        storage.migrate().unwrap();
+
+        let older = alert_fixture(0, 100, 50);
+        let mut newer = alert_fixture(300, 400, 80);
+        newer.reason = AnomalyReason::FirstSeen;
+        storage.insert_anomaly_alerts(&[older, newer]).unwrap();
+
+        let loaded = storage
+            .load_recent_alerts(UNIX_EPOCH + Duration::from_secs(50))
+            .unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].observed_at, 400);
+        assert_eq!(loaded[1].observed_at, 100);
+
+        let filtered = storage
+            .load_recent_alerts(UNIX_EPOCH + Duration::from_secs(200))
+            .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].observed_at, 400);
+    }
+
+    #[test]
+    fn collect_anomaly_history_marks_first_seen_and_samples() {
+        let storage = Storage {
+            conn: Connection::open_in_memory().unwrap(),
+            reports_dir: temp_reports_dir("anomaly-collect-history"),
+        };
+        storage.migrate().unwrap();
+
+        let known = sample_endpoint();
+        let unknown = Endpoint {
+            kind: EndpointKind::Domain,
+            name: "newsite.example".to_string(),
+            source: AttributionSource::TlsSni,
+            protocol: IpProtocol::Tcp,
+        };
+        for window in 0..3_i64 {
+            insert_bucket(&storage, &known, window * ANALYSIS_WINDOW_SECONDS, 1_000, 0);
+        }
+
+        let observations = vec![
+            AnomalyObservation {
+                key: AnomalyKey::new(known.clone(), TrafficDirection::Download),
+                window_start: 3 * ANALYSIS_WINDOW_SECONDS,
+                bytes: 5_000,
+            },
+            AnomalyObservation {
+                key: AnomalyKey::new(unknown.clone(), TrafficDirection::Download),
+                window_start: 3 * ANALYSIS_WINDOW_SECONDS,
+                bytes: 5_000,
+            },
+        ];
+        let history = storage.collect_anomaly_history(&observations, 24).unwrap();
+
+        assert!(!history.is_first_seen(&observations[0].key));
+        assert!(history.is_first_seen(&observations[1].key));
+        assert_eq!(history.baseline_samples(&observations[0].key).len(), 3);
+        assert!(history.baseline_samples(&observations[1].key).is_empty());
+    }
+
+    #[test]
+    fn prune_removes_anomaly_alerts_outside_retention() {
+        let mut storage = Storage {
+            conn: Connection::open_in_memory().unwrap(),
+            reports_dir: temp_reports_dir("anomaly-prune"),
+        };
+        storage.migrate().unwrap();
+
+        let now = epoch_seconds(SystemTime::now());
+        let recent = alert_fixture(0, now, 50);
+        let mut ancient = alert_fixture(60, now - 600 * 24 * 3600, 50);
+        ancient.reason = AnomalyReason::FirstSeen;
+        storage.insert_anomaly_alerts(&[recent, ancient]).unwrap();
+        assert_eq!(
+            storage.load_recent_alerts(UNIX_EPOCH).unwrap().len(),
+            2,
+            "both rows present before prune"
+        );
+
+        storage.prune().unwrap();
+        let remaining = storage.load_recent_alerts(UNIX_EPOCH).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].observed_at, now);
     }
 
     fn temp_reports_dir(name: &str) -> PathBuf {
