@@ -9,7 +9,7 @@ use magnetar::ipc::{
     IpcRequest, IpcServer, IpcServerResponse, default_socket_path, fetch_snapshot,
     snapshot_to_view, unavailable_view,
 };
-use magnetar::tracker::{FlowFilter, SortMode, WatchlistFilter};
+use magnetar::tracker::{AnomalyFilter, FlowFilter, SortMode, WatchlistFilter};
 use magnetar::ui::{TrafficView, Ui, UiAction};
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
@@ -170,6 +170,11 @@ pub(crate) fn run_user_tui(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         reset_scroll = true;
                         true
                     }
+                    UiAction::ToggleAnomalyFilter => {
+                        runtime.tracker.cycle_anomaly_filter();
+                        reset_scroll = true;
+                        true
+                    }
                     UiAction::SetWatchlistLabel(label) => {
                         let rows = runtime.tracker.rows(Instant::now());
                         let direction = runtime.tracker.flow_filter().rule_direction();
@@ -275,6 +280,11 @@ pub(crate) fn run_viewer(socket_path: PathBuf) -> Result<(), Box<dyn std::error:
                         reset_scroll = true;
                         true
                     }
+                    UiAction::ToggleAnomalyFilter => {
+                        state.anomaly_filter = state.anomaly_filter.next();
+                        reset_scroll = true;
+                        true
+                    }
                     UiAction::SetWatchlistLabel(label) => {
                         let message = if state.watchlist_editing {
                             add_watchlist_label_via_ipc(
@@ -334,6 +344,7 @@ struct ViewerState {
     show_hidden: bool,
     watchlist_filter: WatchlistFilter,
     flow_filter: FlowFilter,
+    anomaly_filter: AnomalyFilter,
     sort_mode: SortMode,
     watchlist_editing: bool,
 }
@@ -344,6 +355,7 @@ impl ViewerState {
             show_hidden: false,
             watchlist_filter: WatchlistFilter::Default,
             flow_filter: FlowFilter::All,
+            anomaly_filter: AnomalyFilter::All,
             sort_mode: SortMode::DownloadRate,
             watchlist_editing: false,
         }
@@ -358,6 +370,7 @@ impl ViewerState {
                     self.show_hidden,
                     self.watchlist_filter,
                     self.flow_filter,
+                    self.anomaly_filter,
                     self.sort_mode,
                 )
             }
@@ -396,6 +409,7 @@ fn handle_common_ui_action(ui: &mut Ui, action: UiAction) -> Option<bool> {
         | UiAction::ToggleHidden
         | UiAction::ToggleWatchlistFilter
         | UiAction::ToggleFlowFilter
+        | UiAction::ToggleAnomalyFilter
         | UiAction::SetWatchlistLabel(_)
         | UiAction::RemoveWatchlistRule => None,
     }

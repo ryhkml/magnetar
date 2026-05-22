@@ -1,8 +1,9 @@
+use crate::anomaly::{AnomalyReason, AnomalySeverity, AnomalySummary};
 use crate::attribution::{AttributionSource, Endpoint};
 use crate::capture::CaptureStatus;
 use crate::format::{format_age, format_bytes, format_rate};
 use crate::tracker::{
-    FlowFilter, PayloadMetadataEvent, SortMode, Tracker, TrafficRow, WatchlistFilter,
+    AnomalyFilter, FlowFilter, PayloadMetadataEvent, SortMode, Tracker, TrafficRow, WatchlistFilter,
 };
 use crate::watchlist::{Label, MatchedLabel, WatchlistRuleSnapshot};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
@@ -91,6 +92,7 @@ pub struct TrafficView {
     pub watchlist_rules: Vec<WatchlistRuleSnapshot>,
     pub watchlist_filter: WatchlistFilter,
     pub flow_filter: FlowFilter,
+    pub anomaly_filter: AnomalyFilter,
 }
 
 impl Ui {
@@ -128,6 +130,7 @@ impl Ui {
             watchlist_rules: tracker.watchlist_rule_snapshots(),
             watchlist_filter: tracker.watchlist_filter(),
             flow_filter: tracker.flow_filter(),
+            anomaly_filter: tracker.anomaly_filter(),
         };
         self.draw_view(&view)
     }
@@ -222,9 +225,10 @@ impl Ui {
                     Style::new().fg(Color::Green),
                 ),
                 Span::raw(format!(
-                    " | h Help | i Info | f Filter:{} | g Flow:{} | Enter Preview | {}/{}",
+                    " | h Help | i Info | f Filter:{} | g Flow:{} | a Anomaly:{} | Enter Preview | {}/{}",
                     view.watchlist_filter.display_label(),
                     view.flow_filter.display_label(),
+                    view.anomaly_filter.display_label(),
                     total_rows.min(selected_index + 1),
                     total_rows,
                 )),
@@ -333,6 +337,7 @@ fn ui_action_for_key(code: KeyCode) -> Option<UiAction> {
         KeyCode::Char('i') => UiAction::ToggleInfo,
         KeyCode::Char('f') => UiAction::ToggleWatchlistFilter,
         KeyCode::Char('g') => UiAction::ToggleFlowFilter,
+        KeyCode::Char('a') => UiAction::ToggleAnomalyFilter,
         KeyCode::Char('v') => UiAction::ToggleHidden,
         KeyCode::Char('w') => UiAction::SetWatchlistLabel(Label::Watched),
         KeyCode::Char('t') => UiAction::SetWatchlistLabel(Label::Trusted),
@@ -378,6 +383,7 @@ n       Sort by domain/name
 v       Toggle hidden DNS/IP rows
 f       Cycle watchlist filter
 g       Cycle flow filter
+a       Cycle anomaly filter
 w       Mark selected row as watched
 t       Mark selected row as trusted
 x       Mark selected row as ignored
@@ -415,6 +421,11 @@ fn metadata_text(view: &TrafficView, row: Option<&TrafficRow>) -> String {
     );
     if let Some(matched) = row.watchlist_label {
         text.push_str(&format!("Watchlist: {}\n", watchlist_detail(view, matched)));
+    }
+    if let Some(summary) = row.anomaly_summary.as_ref()
+        && !summary.is_empty()
+    {
+        text.push_str(&format!("Anomaly: {}\n", anomaly_summary_detail(summary)));
     }
     text.push_str(&format!(
         "Flow: {}\nDownloaded: {}\nUploaded: {}\nLast Seen: {}\n\nRecent Metadata:\n",
@@ -479,6 +490,63 @@ fn watchlist_detail(view: &TrafficView, matched: MatchedLabel) -> String {
         detail.insert_str(detail.len() - 1, &format!(", {part}"));
     }
     detail
+}
+
+fn anomaly_summary_detail(summary: &AnomalySummary) -> String {
+    let severity = summary
+        .max_severity
+        .map(anomaly_severity_label)
+        .unwrap_or("info");
+    let total_alerts = summary
+        .alerts
+        .len()
+        .saturating_add(summary.child_alert_count as usize);
+    let mut first_seen = 0u32;
+    let mut volume_spike = 0u32;
+    for alert in &summary.alerts {
+        match alert.reason {
+            AnomalyReason::FirstSeen => first_seen = first_seen.saturating_add(1),
+            AnomalyReason::VolumeSpike => volume_spike = volume_spike.saturating_add(1),
+        }
+    }
+    let mut breakdown_parts: Vec<String> = Vec::new();
+    if first_seen > 0 {
+        breakdown_parts.push(format!(
+            "{} {}",
+            first_seen,
+            anomaly_reason_label(AnomalyReason::FirstSeen)
+        ));
+    }
+    if volume_spike > 0 {
+        breakdown_parts.push(format!(
+            "{} {}",
+            volume_spike,
+            anomaly_reason_label(AnomalyReason::VolumeSpike)
+        ));
+    }
+    if summary.child_alert_count > 0 {
+        breakdown_parts.push(format!("{} from children", summary.child_alert_count));
+    }
+    let breakdown = if breakdown_parts.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", breakdown_parts.join(", "))
+    };
+    let age = summary
+        .latest_observed_at
+        .map(|observed_at| {
+            let seen_at = std::time::UNIX_EPOCH + Duration::from_secs(observed_at as u64);
+            format!(", latest {}", format_age(seen_at))
+        })
+        .unwrap_or_default();
+    format!(
+        "{} ({} alert{}{}{})",
+        severity,
+        total_alerts,
+        if total_alerts == 1 { "" } else { "s" },
+        breakdown,
+        age
+    )
 }
 
 fn metadata_event_matches_row(event: &PayloadMetadataEvent, row: &TrafficRow) -> bool {
@@ -574,6 +642,7 @@ pub enum UiAction {
     ToggleHidden,
     ToggleWatchlistFilter,
     ToggleFlowFilter,
+    ToggleAnomalyFilter,
     SetWatchlistLabel(Label),
     RemoveWatchlistRule,
     MoveUp,
@@ -592,7 +661,9 @@ impl Ui {
 
 fn table_row(row: &TrafficRow, is_last_child: bool, is_selected: bool) -> Row<'static> {
     let is_group = row.is_group;
-    let marker_width = if row.watchlist_label.is_some() { 2 } else { 0 };
+    let anomaly_marker = anomaly_row_marker(row.anomaly_summary.as_ref());
+    let anomaly_width = if anomaly_marker.is_some() { 2 } else { 0 };
+    let watchlist_width = if row.watchlist_label.is_some() { 2 } else { 0 };
     let tree_prefix = if row.depth == 0 {
         ""
     } else if is_last_child {
@@ -601,7 +672,7 @@ fn table_row(row: &TrafficRow, is_last_child: bool, is_selected: bool) -> Row<'s
         "├─ "
     };
     let display_budget = MAX_DOMAIN_DISPLAY_CHARS
-        .saturating_sub(marker_width + tree_prefix.chars().count())
+        .saturating_sub(anomaly_width + watchlist_width + tree_prefix.chars().count())
         .max(3);
     let display_name = truncate_chars(&row.display_name, display_budget);
     let name = format!("{tree_prefix}{display_name}");
@@ -624,16 +695,28 @@ fn table_row(row: &TrafficRow, is_last_child: bool, is_selected: bool) -> Row<'s
     let flow_cell = Cell::from(flow_label(row));
 
     let group_style = Style::new().add_modifier(Modifier::BOLD);
-    let name_cell = if let Some(matched) = row.watchlist_label {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    if let Some((marker, style)) = anomaly_marker {
+        spans.push(Span::styled(format!("{marker} "), style));
+    }
+    if let Some(matched) = row.watchlist_label {
         let (marker, style) = watchlist_marker(matched.label);
-        Cell::from(Line::from(vec![
-            Span::styled(format!("{marker} "), style),
-            Span::styled(name, if is_group { group_style } else { Style::new() }),
-        ]))
-    } else if is_group {
-        Cell::from(name).style(group_style)
+        spans.push(Span::styled(format!("{marker} "), style));
+    }
+    spans.push(Span::styled(
+        name,
+        if is_group { group_style } else { Style::new() },
+    ));
+    let name_cell = if spans.len() == 1
+        && !is_group
+        && anomaly_marker.is_none()
+        && row.watchlist_label.is_none()
+    {
+        Cell::from(spans.remove(0).content.into_owned())
+    } else if spans.len() == 1 && is_group {
+        Cell::from(spans.remove(0).content.into_owned()).style(group_style)
     } else {
-        Cell::from(name)
+        Cell::from(Line::from(spans))
     };
     let source_cell = if is_group {
         Cell::from(source).style(group_style)
@@ -664,6 +747,41 @@ fn watchlist_marker(label: Label) -> (char, Style) {
         Label::Watched => ('*', Style::new().add_modifier(Modifier::BOLD)),
         Label::Trusted => ('~', Style::new().add_modifier(Modifier::DIM)),
         Label::Ignored => ('-', Style::new().add_modifier(Modifier::ITALIC)),
+    }
+}
+
+fn anomaly_row_marker(summary: Option<&AnomalySummary>) -> Option<(char, Style)> {
+    let summary = summary?;
+    if summary.is_empty() {
+        return None;
+    }
+    let severity = summary.max_severity?;
+    Some(anomaly_severity_marker(severity))
+}
+
+fn anomaly_severity_marker(severity: AnomalySeverity) -> (char, Style) {
+    match severity {
+        AnomalySeverity::High => (
+            '!',
+            Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ),
+        AnomalySeverity::Warning => ('!', Style::new().fg(Color::Yellow)),
+        AnomalySeverity::Info => ('i', Style::new().fg(Color::Cyan)),
+    }
+}
+
+fn anomaly_severity_label(severity: AnomalySeverity) -> &'static str {
+    match severity {
+        AnomalySeverity::High => "high",
+        AnomalySeverity::Warning => "warning",
+        AnomalySeverity::Info => "info",
+    }
+}
+
+fn anomaly_reason_label(reason: AnomalyReason) -> &'static str {
+    match reason {
+        AnomalyReason::FirstSeen => "first-seen",
+        AnomalyReason::VolumeSpike => "volume-spike",
     }
 }
 
@@ -814,6 +932,10 @@ mod tests {
             ui_action_for_key(KeyCode::Char('g')),
             Some(UiAction::ToggleFlowFilter)
         );
+        assert_eq!(
+            ui_action_for_key(KeyCode::Char('a')),
+            Some(UiAction::ToggleAnomalyFilter)
+        );
     }
 
     #[test]
@@ -825,6 +947,131 @@ mod tests {
         assert!(text.contains("x       Mark selected row as ignored"));
         assert!(text.contains("r       Remove selected row watchlist rule"));
         assert!(text.contains("g       Cycle flow filter"));
+        assert!(text.contains("a       Cycle anomaly filter"));
+    }
+
+    #[test]
+    fn anomaly_row_marker_reflects_severity() {
+        assert!(anomaly_row_marker(None).is_none());
+        let empty = AnomalySummary::default();
+        assert!(anomaly_row_marker(Some(&empty)).is_none());
+        let high = AnomalySummary {
+            max_severity: Some(AnomalySeverity::High),
+            alerts: Vec::new(),
+            child_alert_count: 1,
+            latest_observed_at: Some(120),
+        };
+        assert_eq!(anomaly_row_marker(Some(&high)).unwrap().0, '!');
+        let warning = AnomalySummary {
+            max_severity: Some(AnomalySeverity::Warning),
+            alerts: Vec::new(),
+            child_alert_count: 1,
+            latest_observed_at: Some(120),
+        };
+        assert_eq!(anomaly_row_marker(Some(&warning)).unwrap().0, '!');
+        let info = AnomalySummary {
+            max_severity: Some(AnomalySeverity::Info),
+            alerts: Vec::new(),
+            child_alert_count: 1,
+            latest_observed_at: Some(120),
+        };
+        assert_eq!(anomaly_row_marker(Some(&info)).unwrap().0, 'i');
+    }
+
+    #[test]
+    fn metadata_text_includes_anomaly_section_when_summary_present() {
+        use crate::anomaly::{AnomalyAlert, AnomalyKey};
+        use crate::packet::TrafficDirection;
+
+        let endpoint = Endpoint {
+            kind: EndpointKind::Domain,
+            name: "api.example.com".to_string(),
+            source: AttributionSource::TlsSni,
+            protocol: IpProtocol::Tcp,
+        };
+        let alert = AnomalyAlert {
+            key: AnomalyKey::new(endpoint.clone(), TrafficDirection::Download),
+            window_start: 0,
+            reason: AnomalyReason::VolumeSpike,
+            severity: AnomalySeverity::Warning,
+            score: 60,
+            current_bytes: 1_000_000,
+            baseline_bytes: Some(100_000),
+            baseline_samples: Some(48),
+            ratio: Some(10.0),
+            mad_score: Some(5.0),
+            observed_at: 120,
+        };
+        let summary = AnomalySummary {
+            max_severity: Some(AnomalySeverity::Warning),
+            alerts: vec![alert],
+            child_alert_count: 0,
+            latest_observed_at: Some(120),
+        };
+        let view = TrafficView {
+            rows: vec![TrafficRow {
+                endpoint: endpoint.clone(),
+                display_name: "api.example.com".to_string(),
+                depth: 1,
+                is_group: false,
+                download_total: 1_000_000,
+                upload_total: 0,
+                download_rate: 0.0,
+                upload_rate: 0.0,
+                last_seen: UNIX_EPOCH + Duration::from_secs(120),
+                watchlist_label: None,
+                watchlist_label_in: None,
+                watchlist_label_out: None,
+                anomaly_summary: Some(summary),
+            }],
+            capture_status: CaptureStatus::NoInterface,
+            metadata_events: Vec::new(),
+            watchlist_rules: Vec::new(),
+            watchlist_filter: WatchlistFilter::Default,
+            flow_filter: FlowFilter::All,
+            anomaly_filter: AnomalyFilter::Active,
+        };
+
+        let text = metadata_text(&view, view.rows.first());
+
+        assert!(text.contains("Anomaly: warning (1 alert"));
+        assert!(text.contains("volume-spike"));
+    }
+
+    #[test]
+    fn metadata_text_omits_anomaly_section_when_summary_empty() {
+        let view = TrafficView {
+            rows: vec![TrafficRow {
+                endpoint: Endpoint {
+                    kind: EndpointKind::Domain,
+                    name: "api.example.com".to_string(),
+                    source: AttributionSource::TlsSni,
+                    protocol: IpProtocol::Tcp,
+                },
+                display_name: "api.example.com".to_string(),
+                depth: 1,
+                is_group: false,
+                download_total: 100,
+                upload_total: 20,
+                download_rate: 0.0,
+                upload_rate: 0.0,
+                last_seen: UNIX_EPOCH + Duration::from_secs(120),
+                watchlist_label: None,
+                watchlist_label_in: None,
+                watchlist_label_out: None,
+                anomaly_summary: None,
+            }],
+            capture_status: CaptureStatus::NoInterface,
+            metadata_events: Vec::new(),
+            watchlist_rules: Vec::new(),
+            watchlist_filter: WatchlistFilter::Default,
+            flow_filter: FlowFilter::All,
+            anomaly_filter: AnomalyFilter::All,
+        };
+
+        let text = metadata_text(&view, view.rows.first());
+
+        assert!(!text.contains("Anomaly:"));
     }
 
     #[test]
@@ -920,6 +1167,7 @@ mod tests {
             watchlist_rules: Vec::new(),
             watchlist_filter: WatchlistFilter::Default,
             flow_filter: FlowFilter::All,
+            anomaly_filter: AnomalyFilter::All,
         };
 
         let text = metadata_text(&view, view.rows.first());
@@ -965,6 +1213,7 @@ mod tests {
             }],
             watchlist_filter: WatchlistFilter::Default,
             flow_filter: FlowFilter::All,
+            anomaly_filter: AnomalyFilter::All,
         };
 
         let text = metadata_text(&view, view.rows.first());

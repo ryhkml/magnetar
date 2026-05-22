@@ -1,6 +1,6 @@
 use crate::capture::CaptureStatus;
 use crate::packet::IpProtocol;
-use crate::tracker::{LiveSnapshot, WatchlistFilter, rows_from_endpoint_snapshots};
+use crate::tracker::{AnomalyFilter, LiveSnapshot, WatchlistFilter, rows_from_endpoint_snapshots};
 use crate::ui::TrafficView;
 use crate::watchlist::{Label, RuleDirection, RuleTarget};
 use serde::{Deserialize, Serialize};
@@ -137,6 +137,7 @@ pub fn snapshot_to_view(
     show_hidden: bool,
     watchlist_filter: WatchlistFilter,
     flow_filter: crate::tracker::FlowFilter,
+    anomaly_filter: AnomalyFilter,
     sort_mode: crate::tracker::SortMode,
 ) -> TrafficView {
     TrafficView {
@@ -145,6 +146,7 @@ pub fn snapshot_to_view(
             show_hidden,
             watchlist_filter,
             flow_filter,
+            anomaly_filter,
             sort_mode,
         ),
         capture_status: snapshot.capture_status.clone(),
@@ -152,6 +154,7 @@ pub fn snapshot_to_view(
         watchlist_rules: snapshot.watchlist_rules.clone(),
         flow_filter,
         watchlist_filter,
+        anomaly_filter,
     }
 }
 
@@ -163,6 +166,7 @@ pub fn unavailable_view() -> TrafficView {
         watchlist_rules: Vec::new(),
         flow_filter: crate::tracker::FlowFilter::All,
         watchlist_filter: WatchlistFilter::Default,
+        anomaly_filter: AnomalyFilter::All,
     }
 }
 
@@ -338,7 +342,7 @@ mod tests {
     fn snapshot_to_view_propagates_anomaly_summary_to_rows() {
         use crate::anomaly::{AnomalySeverity, AnomalySummary};
         use crate::attribution::{AttributionSource, Endpoint, EndpointKind};
-        use crate::tracker::{EndpointUsageSnapshot, FlowFilter, SortMode};
+        use crate::tracker::{AnomalyFilter, EndpointUsageSnapshot, FlowFilter, SortMode};
 
         let endpoint = Endpoint {
             kind: EndpointKind::Domain,
@@ -376,6 +380,7 @@ mod tests {
             false,
             WatchlistFilter::Default,
             FlowFilter::All,
+            AnomalyFilter::All,
             SortMode::Name,
         );
         let child = view

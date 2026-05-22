@@ -64,6 +64,31 @@ impl WatchlistFilter {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnomalyFilter {
+    All,
+    Active,
+    High,
+}
+
+impl AnomalyFilter {
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Active,
+            Self::Active => Self::High,
+            Self::High => Self::All,
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Active => "active",
+            Self::High => "high",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlowFilter {
     All,
     In,
@@ -110,6 +135,7 @@ pub struct Tracker {
     show_hidden: bool,
     watchlist_filter: WatchlistFilter,
     flow_filter: FlowFilter,
+    anomaly_filter: AnomalyFilter,
     sort_mode: SortMode,
 }
 
@@ -301,6 +327,7 @@ impl Tracker {
             show_hidden,
             watchlist_filter: WatchlistFilter::Default,
             flow_filter: FlowFilter::All,
+            anomaly_filter: AnomalyFilter::All,
             sort_mode: SortMode::DownloadRate,
         }
     }
@@ -426,6 +453,7 @@ impl Tracker {
             self.show_hidden,
             self.watchlist_filter,
             self.flow_filter,
+            self.anomaly_filter,
             self.sort_mode,
         )
     }
@@ -526,6 +554,14 @@ impl Tracker {
 
     pub fn flow_filter(&self) -> FlowFilter {
         self.flow_filter
+    }
+
+    pub fn cycle_anomaly_filter(&mut self) {
+        self.anomaly_filter = self.anomaly_filter.next();
+    }
+
+    pub fn anomaly_filter(&self) -> AnomalyFilter {
+        self.anomaly_filter
     }
 
     pub fn watchlist(&self) -> Arc<WatchlistEngine> {
@@ -715,6 +751,7 @@ pub fn rows_from_endpoint_snapshots(
     show_hidden: bool,
     watchlist_filter: WatchlistFilter,
     flow_filter: FlowFilter,
+    anomaly_filter: AnomalyFilter,
     sort_mode: SortMode,
 ) -> Vec<TrafficRow> {
     let raw_rows = endpoints
@@ -724,6 +761,7 @@ pub fn rows_from_endpoint_snapshots(
         .filter(|row| {
             watchlist_filter_matches(row_label_for_flow(row, flow_filter), watchlist_filter)
         })
+        .filter(|row| anomaly_filter_matches(row.anomaly_summary.as_ref(), anomaly_filter))
         .map(|row| TrafficRow {
             endpoint: row.endpoint.clone(),
             display_name: endpoint_display_name(&row.endpoint),
@@ -812,6 +850,16 @@ fn flow_filter_matches(row: &EndpointUsageSnapshot, flow_filter: FlowFilter) -> 
         FlowFilter::In => row.download_total > 0,
         FlowFilter::Out => row.upload_total > 0,
         FlowFilter::InOut => row.download_total > 0 && row.upload_total > 0,
+    }
+}
+
+fn anomaly_filter_matches(summary: Option<&AnomalySummary>, anomaly_filter: AnomalyFilter) -> bool {
+    match anomaly_filter {
+        AnomalyFilter::All => true,
+        AnomalyFilter::Active => summary.is_some_and(|s| !s.is_empty()),
+        AnomalyFilter::High => summary
+            .and_then(|s| s.max_severity)
+            .is_some_and(|severity| severity == AnomalySeverity::High),
     }
 }
 
@@ -1542,6 +1590,7 @@ mod tests {
             false,
             WatchlistFilter::Default,
             FlowFilter::All,
+            AnomalyFilter::All,
             SortMode::Name,
         );
 
@@ -1610,6 +1659,7 @@ mod tests {
             false,
             WatchlistFilter::Watched,
             FlowFilter::All,
+            AnomalyFilter::All,
             SortMode::Name,
         );
         let unlabeled = rows_from_endpoint_snapshots(
@@ -1617,6 +1667,7 @@ mod tests {
             false,
             WatchlistFilter::Unlabeled,
             FlowFilter::All,
+            AnomalyFilter::All,
             SortMode::Name,
         );
 
@@ -1672,6 +1723,7 @@ mod tests {
             false,
             WatchlistFilter::All,
             FlowFilter::In,
+            AnomalyFilter::All,
             SortMode::Name,
         );
         let outbound = rows_from_endpoint_snapshots(
@@ -1679,6 +1731,7 @@ mod tests {
             false,
             WatchlistFilter::All,
             FlowFilter::Out,
+            AnomalyFilter::All,
             SortMode::Name,
         );
         let bidirectional = rows_from_endpoint_snapshots(
@@ -1686,6 +1739,7 @@ mod tests {
             false,
             WatchlistFilter::All,
             FlowFilter::InOut,
+            AnomalyFilter::All,
             SortMode::Name,
         );
 
@@ -2306,6 +2360,137 @@ mod tests {
         assert_eq!(group_summary.child_alert_count, 2);
         assert_eq!(group_summary.latest_observed_at, Some(600));
         assert!(group_summary.alerts.is_empty());
+    }
+
+    #[test]
+    fn anomaly_filter_cycles_through_all_active_high() {
+        assert_eq!(AnomalyFilter::All.next(), AnomalyFilter::Active);
+        assert_eq!(AnomalyFilter::Active.next(), AnomalyFilter::High);
+        assert_eq!(AnomalyFilter::High.next(), AnomalyFilter::All);
+    }
+
+    #[test]
+    fn rows_anomaly_filter_active_keeps_only_alerted_rows() {
+        use crate::anomaly::{AnomalyAlert, AnomalyKey, AnomalyReason, AnomalySeverity};
+        let alerted = Endpoint {
+            kind: EndpointKind::Domain,
+            name: "alert.example.com".to_string(),
+            source: AttributionSource::TlsSni,
+            protocol: IpProtocol::Tcp,
+        };
+        let quiet = Endpoint {
+            kind: EndpointKind::Domain,
+            name: "quiet.example.com".to_string(),
+            source: AttributionSource::TlsSni,
+            protocol: IpProtocol::Tcp,
+        };
+        let mut tracker = Tracker::new(false);
+        tracker.restore(vec![
+            TrafficSnapshot {
+                endpoint: alerted.clone(),
+                download_delta: 100,
+                upload_delta: 20,
+                first_seen: UNIX_EPOCH + Duration::from_secs(60),
+                last_seen: UNIX_EPOCH + Duration::from_secs(120),
+            },
+            TrafficSnapshot {
+                endpoint: quiet.clone(),
+                download_delta: 100,
+                upload_delta: 20,
+                first_seen: UNIX_EPOCH + Duration::from_secs(60),
+                last_seen: UNIX_EPOCH + Duration::from_secs(120),
+            },
+        ]);
+        tracker.set_anomaly_alerts(vec![AnomalyAlert {
+            key: AnomalyKey::new(alerted.clone(), TrafficDirection::Download),
+            window_start: 300,
+            reason: AnomalyReason::VolumeSpike,
+            severity: AnomalySeverity::Warning,
+            score: 60,
+            current_bytes: 1_000_000,
+            baseline_bytes: Some(100_000),
+            baseline_samples: Some(20),
+            ratio: Some(10.0),
+            mad_score: Some(5.0),
+            observed_at: 500,
+        }]);
+
+        tracker.cycle_anomaly_filter();
+        assert_eq!(tracker.anomaly_filter(), AnomalyFilter::Active);
+
+        let rows = tracker.rows(Instant::now());
+        assert!(rows.iter().any(|row| row.endpoint == alerted));
+        assert!(!rows.iter().any(|row| row.endpoint == quiet));
+    }
+
+    #[test]
+    fn rows_anomaly_filter_high_keeps_only_high_severity_rows() {
+        use crate::anomaly::{AnomalyAlert, AnomalyKey, AnomalyReason, AnomalySeverity};
+        let high_endpoint = Endpoint {
+            kind: EndpointKind::Domain,
+            name: "high.example.com".to_string(),
+            source: AttributionSource::TlsSni,
+            protocol: IpProtocol::Tcp,
+        };
+        let warn_endpoint = Endpoint {
+            kind: EndpointKind::Domain,
+            name: "warn.example.com".to_string(),
+            source: AttributionSource::TlsSni,
+            protocol: IpProtocol::Tcp,
+        };
+        let mut tracker = Tracker::new(false);
+        tracker.restore(vec![
+            TrafficSnapshot {
+                endpoint: high_endpoint.clone(),
+                download_delta: 100,
+                upload_delta: 20,
+                first_seen: UNIX_EPOCH + Duration::from_secs(60),
+                last_seen: UNIX_EPOCH + Duration::from_secs(120),
+            },
+            TrafficSnapshot {
+                endpoint: warn_endpoint.clone(),
+                download_delta: 100,
+                upload_delta: 20,
+                first_seen: UNIX_EPOCH + Duration::from_secs(60),
+                last_seen: UNIX_EPOCH + Duration::from_secs(120),
+            },
+        ]);
+        tracker.set_anomaly_alerts(vec![
+            AnomalyAlert {
+                key: AnomalyKey::new(high_endpoint.clone(), TrafficDirection::Download),
+                window_start: 300,
+                reason: AnomalyReason::VolumeSpike,
+                severity: AnomalySeverity::High,
+                score: 90,
+                current_bytes: 5_000_000,
+                baseline_bytes: Some(100_000),
+                baseline_samples: Some(20),
+                ratio: Some(50.0),
+                mad_score: Some(40.0),
+                observed_at: 500,
+            },
+            AnomalyAlert {
+                key: AnomalyKey::new(warn_endpoint.clone(), TrafficDirection::Download),
+                window_start: 300,
+                reason: AnomalyReason::VolumeSpike,
+                severity: AnomalySeverity::Warning,
+                score: 50,
+                current_bytes: 500_000,
+                baseline_bytes: Some(100_000),
+                baseline_samples: Some(20),
+                ratio: Some(5.0),
+                mad_score: Some(3.0),
+                observed_at: 500,
+            },
+        ]);
+
+        tracker.cycle_anomaly_filter();
+        tracker.cycle_anomaly_filter();
+        assert_eq!(tracker.anomaly_filter(), AnomalyFilter::High);
+
+        let rows = tracker.rows(Instant::now());
+        assert!(rows.iter().any(|row| row.endpoint == high_endpoint));
+        assert!(!rows.iter().any(|row| row.endpoint == warn_endpoint));
     }
 
     #[test]
