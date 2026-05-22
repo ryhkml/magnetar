@@ -40,6 +40,7 @@ impl CaptureRuntime {
         let watchlist = Arc::new(WatchlistEngine::from_rules(storage.list_watchlist_rules()?));
         let mut tracker = Tracker::with_watchlist(show_hidden, watchlist);
         tracker.restore(storage.load_current_month()?);
+        tracker.set_anomaly_alerts(storage.load_current_month_alerts()?);
 
         Ok(Self {
             capture,
@@ -157,6 +158,10 @@ impl CaptureRuntime {
             window_start += ANALYSIS_WINDOW_SECONDS;
         }
         self.last_analyzed_window_start = current_window;
+        if total > 0 {
+            self.tracker
+                .set_anomaly_alerts(self.storage.load_current_month_alerts()?);
+        }
         Ok(total)
     }
 }

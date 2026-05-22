@@ -1,3 +1,4 @@
+use crate::anomaly::{AnomalyAlert, AnomalySeverity, AnomalySummary};
 use crate::attribution::{AttributionSource, Attributor, Endpoint, EndpointKind};
 use crate::capture::CaptureStatus;
 use crate::packet::{IpProtocol, Packet, TrafficDirection};
@@ -105,6 +106,7 @@ pub struct Tracker {
     metadata_events: VecDeque<PayloadMetadataEvent>,
     rate_started: Instant,
     watchlist: Arc<WatchlistEngine>,
+    anomaly_alerts: HashMap<Endpoint, Vec<AnomalyAlert>>,
     show_hidden: bool,
     watchlist_filter: WatchlistFilter,
     flow_filter: FlowFilter,
@@ -223,6 +225,7 @@ pub struct TrafficRow {
     pub watchlist_label: Option<MatchedLabel>,
     pub watchlist_label_in: Option<MatchedLabel>,
     pub watchlist_label_out: Option<MatchedLabel>,
+    pub anomaly_summary: Option<AnomalySummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -276,6 +279,8 @@ pub struct EndpointUsageSnapshot {
     pub watchlist_label_in: Option<MatchedLabel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watchlist_label_out: Option<MatchedLabel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anomaly_summary: Option<AnomalySummary>,
 }
 
 impl Tracker {
@@ -292,11 +297,23 @@ impl Tracker {
             metadata_events: VecDeque::new(),
             rate_started: now,
             watchlist,
+            anomaly_alerts: HashMap::new(),
             show_hidden,
             watchlist_filter: WatchlistFilter::Default,
             flow_filter: FlowFilter::All,
             sort_mode: SortMode::DownloadRate,
         }
+    }
+
+    pub fn set_anomaly_alerts(&mut self, alerts: Vec<AnomalyAlert>) {
+        let mut index: HashMap<Endpoint, Vec<AnomalyAlert>> = HashMap::new();
+        for alert in alerts {
+            index
+                .entry(alert.key.endpoint.clone())
+                .or_default()
+                .push(alert);
+        }
+        self.anomaly_alerts = index;
     }
 
     pub fn record_packet(&mut self, packet: &Packet<'_>, now: Instant) {
@@ -432,6 +449,10 @@ impl Tracker {
             .iter()
             .map(|(endpoint, counter)| {
                 let (download_rate, upload_rate) = self.rate_for(endpoint, current_slot);
+                let anomaly_summary = self
+                    .anomaly_alerts
+                    .get(endpoint)
+                    .map(|alerts| endpoint_anomaly_summary(alerts.clone()));
                 EndpointUsageSnapshot {
                     endpoint: endpoint.clone(),
                     download_total: counter.download_total,
@@ -442,6 +463,7 @@ impl Tracker {
                     watchlist_label: counter.watchlist_label,
                     watchlist_label_in: counter.watchlist_label_in,
                     watchlist_label_out: counter.watchlist_label_out,
+                    anomaly_summary,
                 }
             })
             .collect()
@@ -715,10 +737,62 @@ pub fn rows_from_endpoint_snapshots(
             watchlist_label: row_label_for_flow(row, flow_filter),
             watchlist_label_in: row.watchlist_label_in,
             watchlist_label_out: row.watchlist_label_out,
+            anomaly_summary: row.anomaly_summary.clone(),
         })
         .collect::<Vec<_>>();
 
     group_rows(raw_rows, sort_mode)
+}
+
+fn endpoint_anomaly_summary(alerts: Vec<AnomalyAlert>) -> AnomalySummary {
+    if alerts.is_empty() {
+        return AnomalySummary::default();
+    }
+    let max_severity = alerts.iter().map(|a| a.severity).max();
+    let latest_observed_at = alerts.iter().map(|a| a.observed_at).max();
+    AnomalySummary {
+        max_severity,
+        alerts,
+        child_alert_count: 0,
+        latest_observed_at,
+    }
+}
+
+fn group_anomaly_summary(children: &[TrafficRow]) -> Option<AnomalySummary> {
+    let mut max_severity: Option<AnomalySeverity> = None;
+    let mut latest_observed_at: Option<i64> = None;
+    let mut child_alert_count: u32 = 0;
+
+    for child in children {
+        let Some(summary) = child.anomaly_summary.as_ref() else {
+            continue;
+        };
+        if summary.is_empty() {
+            continue;
+        }
+        max_severity = match (max_severity, summary.max_severity) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, b) => b,
+        };
+        latest_observed_at = match (latest_observed_at, summary.latest_observed_at) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, b) => b,
+        };
+        child_alert_count = child_alert_count.saturating_add(summary.alerts.len() as u32);
+    }
+
+    if max_severity.is_none() && child_alert_count == 0 {
+        return None;
+    }
+
+    Some(AnomalySummary {
+        max_severity,
+        alerts: Vec::new(),
+        child_alert_count,
+        latest_observed_at,
+    })
 }
 
 fn row_label_for_flow(
@@ -1102,6 +1176,7 @@ fn group_summary(group: &GroupKey, children: &[TrafficRow]) -> TrafficRow {
         watchlist_label,
         watchlist_label_in,
         watchlist_label_out,
+        anomaly_summary: group_anomaly_summary(children),
     }
 }
 
@@ -1441,6 +1516,7 @@ mod tests {
                 watchlist_label: Some(matched_label(1, Label::Watched)),
                 watchlist_label_in: Some(matched_label(1, Label::Watched)),
                 watchlist_label_out: Some(matched_label(1, Label::Watched)),
+                anomaly_summary: None,
             },
             EndpointUsageSnapshot {
                 endpoint: Endpoint {
@@ -1457,6 +1533,7 @@ mod tests {
                 watchlist_label: Some(matched_label(2, Label::Ignored)),
                 watchlist_label_in: Some(matched_label(2, Label::Ignored)),
                 watchlist_label_out: Some(matched_label(2, Label::Ignored)),
+                anomaly_summary: None,
             },
         ];
 
@@ -1490,6 +1567,7 @@ mod tests {
                 watchlist_label: Some(matched_label(1, Label::Watched)),
                 watchlist_label_in: Some(matched_label(1, Label::Watched)),
                 watchlist_label_out: Some(matched_label(1, Label::Watched)),
+                anomaly_summary: None,
             },
             EndpointUsageSnapshot {
                 endpoint: Endpoint {
@@ -1506,6 +1584,7 @@ mod tests {
                 watchlist_label: Some(matched_label(2, Label::Trusted)),
                 watchlist_label_in: Some(matched_label(2, Label::Trusted)),
                 watchlist_label_out: Some(matched_label(2, Label::Trusted)),
+                anomaly_summary: None,
             },
             EndpointUsageSnapshot {
                 endpoint: Endpoint {
@@ -1522,6 +1601,7 @@ mod tests {
                 watchlist_label: None,
                 watchlist_label_in: None,
                 watchlist_label_out: None,
+                anomaly_summary: None,
             },
         ];
 
@@ -1579,6 +1659,7 @@ mod tests {
             watchlist_label: None,
             watchlist_label_in: None,
             watchlist_label_out: None,
+            anomaly_summary: None,
         };
         let endpoints = vec![
             endpoint("download.example.com", 100, 0),
@@ -2148,6 +2229,104 @@ mod tests {
     fn keeps_numeric_hostname_domains_as_full_group_names() {
         assert_eq!(canonical_domain_group("192.168.19.117"), "192.168.19.117");
         assert_eq!(canonical_domain_group("192.168.19"), "192.168.19");
+    }
+
+    #[test]
+    fn rows_attach_per_endpoint_anomaly_summary_and_group_aggregate() {
+        use crate::anomaly::{
+            AnomalyAlert, AnomalyKey, AnomalyReason, AnomalySeverity, SCORE_HIGH_THRESHOLD,
+            SCORE_WARNING_THRESHOLD,
+        };
+        let endpoint = Endpoint {
+            kind: EndpointKind::Domain,
+            name: "api.example.com".to_string(),
+            source: AttributionSource::TlsSni,
+            protocol: IpProtocol::Tcp,
+        };
+        let mut tracker = Tracker::new(false);
+        tracker.restore(vec![TrafficSnapshot {
+            endpoint: endpoint.clone(),
+            download_delta: 100,
+            upload_delta: 20,
+            first_seen: UNIX_EPOCH + Duration::from_secs(60),
+            last_seen: UNIX_EPOCH + Duration::from_secs(120),
+        }]);
+
+        let alert_high = AnomalyAlert {
+            key: AnomalyKey::new(endpoint.clone(), TrafficDirection::Download),
+            window_start: 300,
+            reason: AnomalyReason::VolumeSpike,
+            severity: AnomalySeverity::High,
+            score: SCORE_HIGH_THRESHOLD,
+            current_bytes: 10_000_000,
+            baseline_bytes: Some(100_000),
+            baseline_samples: Some(20),
+            ratio: Some(100.0),
+            mad_score: Some(50.0),
+            observed_at: 600,
+        };
+        let alert_warn = AnomalyAlert {
+            key: AnomalyKey::new(endpoint.clone(), TrafficDirection::Upload),
+            window_start: 300,
+            reason: AnomalyReason::FirstSeen,
+            severity: AnomalySeverity::Warning,
+            score: SCORE_WARNING_THRESHOLD,
+            current_bytes: 5_000,
+            baseline_bytes: None,
+            baseline_samples: None,
+            ratio: None,
+            mad_score: None,
+            observed_at: 500,
+        };
+        tracker.set_anomaly_alerts(vec![alert_high.clone(), alert_warn.clone()]);
+
+        let rows = tracker.rows(Instant::now());
+        let child = rows
+            .iter()
+            .find(|row| !row.is_group && row.endpoint == endpoint)
+            .expect("child row present");
+        let child_summary = child
+            .anomaly_summary
+            .as_ref()
+            .expect("child summary attached");
+        assert_eq!(child_summary.max_severity, Some(AnomalySeverity::High));
+        assert_eq!(child_summary.alerts.len(), 2);
+        assert_eq!(child_summary.latest_observed_at, Some(600));
+        assert_eq!(child_summary.child_alert_count, 0);
+
+        let group = rows
+            .iter()
+            .find(|row| row.is_group && row.display_name == "example.com")
+            .expect("group row present");
+        let group_summary = group
+            .anomaly_summary
+            .as_ref()
+            .expect("group summary aggregated");
+        assert_eq!(group_summary.max_severity, Some(AnomalySeverity::High));
+        assert_eq!(group_summary.child_alert_count, 2);
+        assert_eq!(group_summary.latest_observed_at, Some(600));
+        assert!(group_summary.alerts.is_empty());
+    }
+
+    #[test]
+    fn rows_have_no_anomaly_summary_when_unaffected() {
+        let endpoint = Endpoint {
+            kind: EndpointKind::Domain,
+            name: "api.example.com".to_string(),
+            source: AttributionSource::TlsSni,
+            protocol: IpProtocol::Tcp,
+        };
+        let mut tracker = Tracker::new(false);
+        tracker.restore(vec![TrafficSnapshot {
+            endpoint,
+            download_delta: 100,
+            upload_delta: 20,
+            first_seen: UNIX_EPOCH + Duration::from_secs(60),
+            last_seen: UNIX_EPOCH + Duration::from_secs(120),
+        }]);
+
+        let rows = tracker.rows(Instant::now());
+        assert!(rows.iter().all(|row| row.anomaly_summary.is_none()));
     }
 
     fn packet(

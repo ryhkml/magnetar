@@ -405,6 +405,7 @@ mod tests {
             watchlist_label: None,
             watchlist_label_in: None,
             watchlist_label_out: None,
+            anomaly_summary: None,
         }
     }
 
