@@ -1,3 +1,4 @@
+pub mod anomaly;
 pub mod attribution;
 pub mod capture;
 pub mod cli;
