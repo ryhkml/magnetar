@@ -1,3 +1,4 @@
+use magnetar::anomaly::{ANALYSIS_WINDOW_SECONDS, align_window_start, detect_anomalies};
 use magnetar::capture::{CaptureManager, CaptureMode, permission_help};
 use magnetar::storage::Storage;
 use magnetar::tracker::{LiveSnapshot, Tracker};
@@ -6,12 +7,13 @@ use std::io;
 use std::os::fd::RawFd;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const MAX_PACKETS_PER_TICK: usize = 2048;
 pub(crate) const DB_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
 pub(crate) const REPORT_AND_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 pub(crate) const INTERFACE_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+pub(crate) const ANOMALY_BASELINE_WINDOWS: usize = 288;
 
 pub(crate) struct CaptureRuntime {
     pub capture: CaptureManager,
@@ -20,6 +22,7 @@ pub(crate) struct CaptureRuntime {
     last_interface_refresh: Instant,
     last_flush: Instant,
     last_prune: Instant,
+    last_analyzed_window_start: i64,
 }
 
 impl CaptureRuntime {
@@ -45,6 +48,7 @@ impl CaptureRuntime {
             last_interface_refresh: Instant::now(),
             last_flush: Instant::now(),
             last_prune: Instant::now(),
+            last_analyzed_window_start: align_window_start(epoch_seconds_now()),
         })
     }
 
@@ -60,6 +64,9 @@ impl CaptureRuntime {
                 return Err(err.into());
             }
             self.last_flush = Instant::now();
+            if let Err(err) = self.analyze_completed_windows() {
+                eprintln!("warn: failed to analyze anomaly windows: {err}");
+            }
         }
 
         if self.last_prune.elapsed() >= REPORT_AND_PRUNE_INTERVAL {
@@ -119,6 +126,46 @@ impl CaptureRuntime {
     pub fn flush(&mut self) -> rusqlite::Result<()> {
         self.tracker.flush(&mut self.storage)
     }
+
+    pub fn analyze_completed_windows(&mut self) -> rusqlite::Result<usize> {
+        let now = epoch_seconds_now();
+        let current_window = align_window_start(now);
+        if current_window <= self.last_analyzed_window_start {
+            return Ok(0);
+        }
+        let watchlist = self.tracker.watchlist();
+        let mut total = 0;
+        let mut window_start = self.last_analyzed_window_start;
+        while window_start < current_window {
+            let observations = self.storage.observations_for_window(window_start)?;
+            if !observations.is_empty() {
+                let history = self
+                    .storage
+                    .collect_anomaly_history(&observations, ANOMALY_BASELINE_WINDOWS)?;
+                let engine = Arc::clone(&watchlist);
+                let alerts = detect_anomalies(
+                    &observations,
+                    &history,
+                    |endpoint| engine.match_endpoint(endpoint).map(|matched| matched.label),
+                    now,
+                );
+                if !alerts.is_empty() {
+                    total += alerts.len();
+                    self.storage.insert_anomaly_alerts(&alerts)?;
+                }
+            }
+            window_start += ANALYSIS_WINDOW_SECONDS;
+        }
+        self.last_analyzed_window_start = current_window;
+        Ok(total)
+    }
+}
+
+fn epoch_seconds_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
 }
 
 pub(crate) fn refresh_capture(

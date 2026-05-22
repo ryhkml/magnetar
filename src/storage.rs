@@ -706,6 +706,51 @@ impl Storage {
         rows.collect()
     }
 
+    pub fn observations_for_window(
+        &self,
+        window_start: i64,
+    ) -> rusqlite::Result<Vec<AnomalyObservation>> {
+        let window_end = window_start + ANALYSIS_WINDOW_SECONDS;
+        let mut statement = self.conn.prepare(
+            "SELECT endpoint_kind, endpoint, attribution_source, protocol,
+                    SUM(download_bytes), SUM(upload_bytes)
+             FROM traffic_buckets
+             WHERE bucket_start >= ?1 AND bucket_start < ?2
+             GROUP BY endpoint_kind, endpoint, attribution_source, protocol",
+        )?;
+        let rows = statement.query_map(params![window_start, window_end], |row| {
+            let endpoint = Endpoint {
+                kind: parse_endpoint_kind(row.get::<_, String>(0)?.as_str()),
+                name: row.get(1)?,
+                source: parse_attribution_source(row.get::<_, String>(2)?.as_str()),
+                protocol: parse_protocol(row.get::<_, String>(3)?.as_str()),
+            };
+            let download = non_negative_bytes(row.get(4)?);
+            let upload = non_negative_bytes(row.get(5)?);
+            Ok((endpoint, download, upload))
+        })?;
+
+        let mut observations = Vec::new();
+        for row in rows {
+            let (endpoint, download, upload) = row?;
+            if download > 0 {
+                observations.push(AnomalyObservation {
+                    key: AnomalyKey::new(endpoint.clone(), TrafficDirection::Download),
+                    window_start,
+                    bytes: download,
+                });
+            }
+            if upload > 0 {
+                observations.push(AnomalyObservation {
+                    key: AnomalyKey::new(endpoint, TrafficDirection::Upload),
+                    window_start,
+                    bytes: upload,
+                });
+            }
+        }
+        Ok(observations)
+    }
+
     pub fn collect_anomaly_history(
         &self,
         observations: &[AnomalyObservation],
@@ -2051,6 +2096,73 @@ mod tests {
         assert!(history.is_first_seen(&observations[1].key));
         assert_eq!(history.baseline_samples(&observations[0].key).len(), 3);
         assert!(history.baseline_samples(&observations[1].key).is_empty());
+    }
+
+    #[test]
+    fn observations_for_window_emits_per_direction_observations() {
+        let storage = Storage {
+            conn: Connection::open_in_memory().unwrap(),
+            reports_dir: temp_reports_dir("anomaly-obs-window"),
+        };
+        storage.migrate().unwrap();
+
+        let endpoint = sample_endpoint();
+        let other = Endpoint {
+            kind: EndpointKind::Domain,
+            name: "other.example".to_string(),
+            source: AttributionSource::TlsSni,
+            protocol: IpProtocol::Tcp,
+        };
+        for offset in 0..5_i64 {
+            insert_bucket(&storage, &endpoint, offset * 60, 1_000, 200);
+        }
+        insert_bucket(&storage, &other, 60, 7_000, 0);
+        insert_bucket(&storage, &endpoint, ANALYSIS_WINDOW_SECONDS, 9_999, 9_999);
+
+        let observations = storage.observations_for_window(0).unwrap();
+        let mut by_key: std::collections::HashMap<(String, TrafficDirection), u64> =
+            std::collections::HashMap::new();
+        for obs in observations {
+            assert_eq!(obs.window_start, 0);
+            by_key.insert((obs.key.endpoint.name, obs.key.direction), obs.bytes);
+        }
+        assert_eq!(
+            by_key.get(&("example.com".to_string(), TrafficDirection::Download)),
+            Some(&5_000)
+        );
+        assert_eq!(
+            by_key.get(&("example.com".to_string(), TrafficDirection::Upload)),
+            Some(&1_000)
+        );
+        assert_eq!(
+            by_key.get(&("other.example".to_string(), TrafficDirection::Download)),
+            Some(&7_000)
+        );
+        assert!(!by_key.contains_key(&("other.example".to_string(), TrafficDirection::Upload)));
+    }
+
+    #[test]
+    fn end_to_end_window_analysis_emits_first_seen_alert() {
+        let mut storage = Storage {
+            conn: Connection::open_in_memory().unwrap(),
+            reports_dir: temp_reports_dir("anomaly-end-to-end"),
+        };
+        storage.migrate().unwrap();
+
+        let endpoint = sample_endpoint();
+        insert_bucket(&storage, &endpoint, 0, 4_096, 0);
+        let observations = storage.observations_for_window(0).unwrap();
+        assert_eq!(observations.len(), 1);
+
+        let history = storage.collect_anomaly_history(&observations, 24).unwrap();
+        let alerts = crate::anomaly::detect_anomalies(&observations, &history, |_| None, 100);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].reason, AnomalyReason::FirstSeen);
+
+        storage.insert_anomaly_alerts(&alerts).unwrap();
+        let loaded = storage.load_recent_alerts(UNIX_EPOCH).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].observed_at, 100);
     }
 
     #[test]

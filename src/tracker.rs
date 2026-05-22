@@ -506,6 +506,10 @@ impl Tracker {
         self.flow_filter
     }
 
+    pub fn watchlist(&self) -> Arc<WatchlistEngine> {
+        Arc::clone(&self.watchlist)
+    }
+
     pub fn replace_watchlist(&mut self, watchlist: Arc<WatchlistEngine>) {
         let engine = Arc::clone(&watchlist);
         for (endpoint, counter) in &mut self.counters {
