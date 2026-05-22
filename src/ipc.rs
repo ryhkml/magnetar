@@ -244,4 +244,157 @@ mod tests {
             response
         );
     }
+
+    #[test]
+    fn snapshot_round_trips_anomaly_summary() {
+        use crate::anomaly::{
+            AnomalyAlert, AnomalyKey, AnomalyReason, AnomalySeverity, AnomalySummary,
+        };
+        use crate::attribution::{AttributionSource, Endpoint, EndpointKind};
+        use crate::packet::TrafficDirection;
+        use crate::tracker::EndpointUsageSnapshot;
+
+        let endpoint = Endpoint {
+            kind: EndpointKind::Domain,
+            name: "api.example.com".to_string(),
+            source: AttributionSource::TlsSni,
+            protocol: IpProtocol::Tcp,
+        };
+        let alert = AnomalyAlert {
+            key: AnomalyKey::new(endpoint.clone(), TrafficDirection::Download),
+            window_start: 300,
+            reason: AnomalyReason::VolumeSpike,
+            severity: AnomalySeverity::High,
+            score: 90,
+            current_bytes: 1_000_000,
+            baseline_bytes: Some(10_000),
+            baseline_samples: Some(20),
+            ratio: Some(100.0),
+            mad_score: Some(50.0),
+            observed_at: 600,
+        };
+        let snapshot = LiveSnapshot {
+            capture_status: CaptureStatus::NoInterface,
+            generated_at: 700,
+            endpoints: vec![EndpointUsageSnapshot {
+                endpoint,
+                download_total: 1_000_000,
+                upload_total: 0,
+                download_rate: 0.0,
+                upload_rate: 0.0,
+                last_seen: 600,
+                watchlist_label: None,
+                watchlist_label_in: None,
+                watchlist_label_out: None,
+                anomaly_summary: Some(AnomalySummary {
+                    max_severity: Some(AnomalySeverity::High),
+                    alerts: vec![alert],
+                    child_alert_count: 0,
+                    latest_observed_at: Some(600),
+                }),
+            }],
+            metadata_events: Vec::new(),
+            watchlist_editing: false,
+            watchlist_rules: Vec::new(),
+        };
+
+        let json = serde_json::to_string(&snapshot).unwrap();
+        let decoded: LiveSnapshot = serde_json::from_str(&json).unwrap();
+        let summary = decoded.endpoints[0]
+            .anomaly_summary
+            .as_ref()
+            .expect("anomaly summary preserved");
+        assert_eq!(summary.max_severity, Some(AnomalySeverity::High));
+        assert_eq!(summary.alerts.len(), 1);
+        assert_eq!(summary.latest_observed_at, Some(600));
+    }
+
+    #[test]
+    fn snapshot_without_anomaly_fields_decodes_with_defaults() {
+        let json = r#"{
+            "capture_status": "NoInterface",
+            "generated_at": 60,
+            "endpoints": [{
+                "endpoint": {
+                    "kind": "Domain",
+                    "name": "example.com",
+                    "source": "TlsSni",
+                    "protocol": "Tcp"
+                },
+                "download_total": 100,
+                "upload_total": 20,
+                "download_rate": 0.0,
+                "upload_rate": 0.0,
+                "last_seen": 120
+            }],
+            "metadata_events": []
+        }"#;
+
+        let snapshot: LiveSnapshot = serde_json::from_str(json).unwrap();
+        assert!(snapshot.endpoints[0].anomaly_summary.is_none());
+    }
+
+    #[test]
+    fn snapshot_to_view_propagates_anomaly_summary_to_rows() {
+        use crate::anomaly::{AnomalySeverity, AnomalySummary};
+        use crate::attribution::{AttributionSource, Endpoint, EndpointKind};
+        use crate::tracker::{EndpointUsageSnapshot, FlowFilter, SortMode};
+
+        let endpoint = Endpoint {
+            kind: EndpointKind::Domain,
+            name: "api.example.com".to_string(),
+            source: AttributionSource::TlsSni,
+            protocol: IpProtocol::Tcp,
+        };
+        let snapshot = LiveSnapshot {
+            capture_status: CaptureStatus::NoInterface,
+            generated_at: 0,
+            endpoints: vec![EndpointUsageSnapshot {
+                endpoint: endpoint.clone(),
+                download_total: 100,
+                upload_total: 20,
+                download_rate: 0.0,
+                upload_rate: 0.0,
+                last_seen: 120,
+                watchlist_label: None,
+                watchlist_label_in: None,
+                watchlist_label_out: None,
+                anomaly_summary: Some(AnomalySummary {
+                    max_severity: Some(AnomalySeverity::Warning),
+                    alerts: Vec::new(),
+                    child_alert_count: 0,
+                    latest_observed_at: Some(120),
+                }),
+            }],
+            metadata_events: Vec::new(),
+            watchlist_editing: false,
+            watchlist_rules: Vec::new(),
+        };
+
+        let view = snapshot_to_view(
+            &snapshot,
+            false,
+            WatchlistFilter::Default,
+            FlowFilter::All,
+            SortMode::Name,
+        );
+        let child = view
+            .rows
+            .iter()
+            .find(|row| !row.is_group && row.endpoint == endpoint)
+            .expect("child row");
+        assert_eq!(
+            child.anomaly_summary.as_ref().and_then(|s| s.max_severity),
+            Some(AnomalySeverity::Warning)
+        );
+        let group = view
+            .rows
+            .iter()
+            .find(|row| row.is_group && row.display_name == "example.com")
+            .expect("group row");
+        assert_eq!(
+            group.anomaly_summary.as_ref().and_then(|s| s.max_severity),
+            Some(AnomalySeverity::Warning)
+        );
+    }
 }
