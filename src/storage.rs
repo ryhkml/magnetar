@@ -172,6 +172,7 @@ impl Storage {
         let ip_detail_rows = self.monthly_detail_rows(month, "ip")?;
         let attribution_rows = self.monthly_attribution_rows(month)?;
         let watchlist_rows = self.monthly_watchlist_rows(month)?;
+        let anomaly_summary = AnomalyReportSummary::from_alerts(&self.monthly_alerts(month)?);
         let summary = ReportSummary::from_rows(month, &domain_rows, &ip_rows)?;
         let all_rows = all_report_rows(&domain_rows, &ip_rows);
         let mut markdown = format!("# Magnetar Monthly Usage - {month}\n\n");
@@ -193,6 +194,10 @@ impl Storage {
         push_attribution_table(&mut markdown, &attribution_rows);
         markdown.push_str("\n## Watchlist Summary\n\n");
         push_watchlist_table(&mut markdown, &watchlist_rows);
+        if !anomaly_summary.is_empty() {
+            markdown.push_str("\n## Anomaly Summary\n\n");
+            push_anomaly_summary(&mut markdown, &anomaly_summary);
+        }
         markdown.push_str("\n## Usage Notes\n\n");
         push_usage_notes(&mut markdown, &domain_rows, &ip_rows);
         markdown.push_str("## Grouped Traffic Detail\n\n");
@@ -706,6 +711,20 @@ impl Storage {
         rows.collect()
     }
 
+    fn monthly_alerts(&self, month: &str) -> rusqlite::Result<Vec<AnomalyAlert>> {
+        let mut statement = self.conn.prepare(
+            "SELECT
+                window_start, endpoint_kind, endpoint, attribution_source, protocol,
+                direction, reason, severity, score, current_bytes,
+                baseline_bytes, baseline_samples, ratio, mad_score, observed_at
+             FROM anomaly_alerts
+             WHERE strftime('%Y-%m', observed_at, 'unixepoch', 'localtime') = ?1
+             ORDER BY observed_at DESC",
+        )?;
+        let rows = statement.query_map(params![month], map_anomaly_alert)?;
+        rows.collect()
+    }
+
     pub fn observations_for_window(
         &self,
         window_start: i64,
@@ -1180,6 +1199,206 @@ fn label_rank(label: Label) -> u8 {
         Label::Trusted => 1,
         Label::Ignored => 2,
     }
+}
+
+const ANOMALY_REPORT_TOP_LIMIT: usize = 10;
+
+struct AnomalyEndpointRow {
+    endpoint_kind: EndpointKind,
+    endpoint: String,
+    alert_count: u32,
+    first_seen_count: u32,
+    spike_count: u32,
+    max_severity: AnomalySeverity,
+    latest_observed_at: i64,
+}
+
+struct AnomalyReportSummary {
+    total_alerts: u32,
+    high_count: u32,
+    warning_count: u32,
+    info_count: u32,
+    first_seen_count: u32,
+    spike_count: u32,
+    top_endpoints: Vec<AnomalyEndpointRow>,
+}
+
+impl AnomalyReportSummary {
+    fn from_alerts(alerts: &[AnomalyAlert]) -> Self {
+        let mut summary = Self {
+            total_alerts: 0,
+            high_count: 0,
+            warning_count: 0,
+            info_count: 0,
+            first_seen_count: 0,
+            spike_count: 0,
+            top_endpoints: Vec::new(),
+        };
+
+        for alert in alerts {
+            summary.total_alerts = summary.total_alerts.saturating_add(1);
+            match alert.severity {
+                AnomalySeverity::High => summary.high_count = summary.high_count.saturating_add(1),
+                AnomalySeverity::Warning => {
+                    summary.warning_count = summary.warning_count.saturating_add(1)
+                }
+                AnomalySeverity::Info => summary.info_count = summary.info_count.saturating_add(1),
+            }
+            match alert.reason {
+                AnomalyReason::FirstSeen => {
+                    summary.first_seen_count = summary.first_seen_count.saturating_add(1)
+                }
+                AnomalyReason::VolumeSpike => {
+                    summary.spike_count = summary.spike_count.saturating_add(1)
+                }
+            }
+
+            let endpoint_kind = alert.key.endpoint.kind;
+            let endpoint_name = alert.key.endpoint.name.clone();
+            let existing = summary
+                .top_endpoints
+                .iter_mut()
+                .find(|row| row.endpoint_kind == endpoint_kind && row.endpoint == endpoint_name);
+            if let Some(row) = existing {
+                row.alert_count = row.alert_count.saturating_add(1);
+                row.max_severity = row.max_severity.max(alert.severity);
+                row.latest_observed_at = row.latest_observed_at.max(alert.observed_at);
+                match alert.reason {
+                    AnomalyReason::FirstSeen => {
+                        row.first_seen_count = row.first_seen_count.saturating_add(1)
+                    }
+                    AnomalyReason::VolumeSpike => {
+                        row.spike_count = row.spike_count.saturating_add(1)
+                    }
+                }
+            } else {
+                let (first_seen_count, spike_count) = match alert.reason {
+                    AnomalyReason::FirstSeen => (1, 0),
+                    AnomalyReason::VolumeSpike => (0, 1),
+                };
+                summary.top_endpoints.push(AnomalyEndpointRow {
+                    endpoint_kind,
+                    endpoint: endpoint_name,
+                    alert_count: 1,
+                    first_seen_count,
+                    spike_count,
+                    max_severity: alert.severity,
+                    latest_observed_at: alert.observed_at,
+                });
+            }
+        }
+
+        summary.top_endpoints.sort_by(|a, b| {
+            severity_rank(b.max_severity)
+                .cmp(&severity_rank(a.max_severity))
+                .then(b.alert_count.cmp(&a.alert_count))
+                .then(b.latest_observed_at.cmp(&a.latest_observed_at))
+                .then(a.endpoint.cmp(&b.endpoint))
+        });
+        summary.top_endpoints.truncate(ANOMALY_REPORT_TOP_LIMIT);
+        summary
+    }
+
+    fn is_empty(&self) -> bool {
+        self.total_alerts == 0
+    }
+}
+
+fn severity_rank(severity: AnomalySeverity) -> u8 {
+    match severity {
+        AnomalySeverity::High => 2,
+        AnomalySeverity::Warning => 1,
+        AnomalySeverity::Info => 0,
+    }
+}
+
+fn severity_label(severity: AnomalySeverity) -> &'static str {
+    match severity {
+        AnomalySeverity::High => "high",
+        AnomalySeverity::Warning => "warning",
+        AnomalySeverity::Info => "info",
+    }
+}
+
+fn endpoint_kind_label(kind: EndpointKind) -> &'static str {
+    match kind {
+        EndpointKind::Domain => "domain",
+        EndpointKind::Ip => "ip",
+        EndpointKind::Dns => "dns",
+    }
+}
+
+fn push_anomaly_summary(markdown: &mut String, summary: &AnomalyReportSummary) {
+    markdown.push_str("| Metric | Value |\n");
+    markdown.push_str("| --- | ---: |\n");
+    markdown.push_str(&format!("| Total Alerts | {} |\n", summary.total_alerts));
+    markdown.push_str(&format!("| High Severity | {} |\n", summary.high_count));
+    markdown.push_str(&format!(
+        "| Warning Severity | {} |\n",
+        summary.warning_count
+    ));
+    markdown.push_str(&format!("| Info Severity | {} |\n", summary.info_count));
+    markdown.push_str(&format!(
+        "| First-Seen Alerts | {} |\n",
+        summary.first_seen_count
+    ));
+    markdown.push_str(&format!(
+        "| Volume Spike Alerts | {} |\n",
+        summary.spike_count
+    ));
+
+    markdown.push_str("\n### Top Anomaly Endpoints\n\n");
+    if summary.top_endpoints.is_empty() {
+        markdown.push_str("_No data._\n");
+        return;
+    }
+    markdown.push_str(
+        "| Rank | Endpoint | Kind | Alerts | First-Seen | Spike | Max Severity | Last Observed |\n",
+    );
+    markdown.push_str("| ---: | --- | --- | ---: | ---: | ---: | --- | --- |\n");
+    for (index, row) in summary.top_endpoints.iter().enumerate() {
+        markdown.push_str(&format!(
+            "| {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            index + 1,
+            escape_markdown_table_cell(&row.endpoint),
+            endpoint_kind_label(row.endpoint_kind),
+            row.alert_count,
+            row.first_seen_count,
+            row.spike_count,
+            severity_label(row.max_severity),
+            format_observed_at(row.latest_observed_at),
+        ));
+    }
+}
+
+fn format_observed_at(observed_at: i64) -> String {
+    if observed_at <= 0 {
+        return "-".to_string();
+    }
+    let seconds = observed_at;
+    let days = seconds.div_euclid(86_400);
+    let secs_of_day = seconds.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    if month <= 2 {
+        year += 1;
+    }
+
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+        year, month, day, hour, minute, second
+    )
 }
 
 fn push_usage_notes(markdown: &mut String, domains: &[ReportRow], ips: &[ReportRow]) {
@@ -1744,6 +1963,105 @@ mod tests {
         assert!(report.contains("| watched | 1 | 125.0 KB | 250.0 KB | 375.0 KB |"));
         assert!(report.contains("| Total Downloaded | 126.0 KB |"));
         assert!(report.contains("| Total Uploaded | 252.0 KB |"));
+    }
+
+    #[test]
+    fn monthly_report_omits_anomaly_section_when_no_alerts() {
+        let storage = Storage {
+            conn: Connection::open_in_memory().unwrap(),
+            reports_dir: temp_reports_dir("anomaly-report-empty"),
+        };
+        storage.migrate().unwrap();
+        storage
+            .conn
+            .execute(
+                "INSERT INTO traffic_buckets (
+                    bucket_start, endpoint_kind, endpoint, attribution_source, protocol,
+                    download_bytes, upload_bytes, first_seen, last_seen
+                ) VALUES (?1, 'domain', 'example.com', 'tls_sni', 'tcp', 125000, 250000, ?1, ?1)",
+                params![1_704_067_200i64],
+            )
+            .unwrap();
+
+        let generated = storage.generate_monthly_reports().unwrap();
+        let report = fs::read_to_string(&generated[0]).unwrap();
+        assert!(!report.contains("## Anomaly Summary"));
+        assert!(!report.contains("### Top Anomaly Endpoints"));
+    }
+
+    #[test]
+    fn monthly_report_includes_anomaly_section_with_counts_and_top_endpoints() {
+        let mut storage = Storage {
+            conn: Connection::open_in_memory().unwrap(),
+            reports_dir: temp_reports_dir("anomaly-report"),
+        };
+        storage.migrate().unwrap();
+        storage
+            .conn
+            .execute(
+                "INSERT INTO traffic_buckets (
+                    bucket_start, endpoint_kind, endpoint, attribution_source, protocol,
+                    download_bytes, upload_bytes, first_seen, last_seen
+                ) VALUES (?1, 'domain', 'example.com', 'tls_sni', 'tcp', 125000, 250000, ?1, ?1)",
+                params![1_704_067_200i64],
+            )
+            .unwrap();
+
+        let observed_at = 1_704_067_200i64;
+        let high_alert = AnomalyAlert {
+            key: AnomalyKey::new(sample_endpoint(), TrafficDirection::Download),
+            window_start: observed_at,
+            reason: AnomalyReason::VolumeSpike,
+            severity: AnomalySeverity::High,
+            score: 90,
+            current_bytes: 8_000_000,
+            baseline_bytes: Some(500_000),
+            baseline_samples: Some(18),
+            ratio: Some(16.0),
+            mad_score: Some(9.5),
+            observed_at: observed_at + 30,
+        };
+        let info_alert = AnomalyAlert {
+            key: AnomalyKey::new(
+                Endpoint {
+                    kind: EndpointKind::Ip,
+                    name: "192.0.2.10:443".to_string(),
+                    source: AttributionSource::RawIp,
+                    protocol: IpProtocol::Tcp,
+                },
+                TrafficDirection::Upload,
+            ),
+            window_start: observed_at,
+            reason: AnomalyReason::FirstSeen,
+            severity: AnomalySeverity::Info,
+            score: 10,
+            current_bytes: 50_000,
+            baseline_bytes: None,
+            baseline_samples: None,
+            ratio: None,
+            mad_score: None,
+            observed_at: observed_at + 60,
+        };
+        storage
+            .insert_anomaly_alerts(&[high_alert, info_alert])
+            .unwrap();
+
+        let generated = storage.generate_monthly_reports().unwrap();
+        let report = fs::read_to_string(&generated[0]).unwrap();
+
+        assert!(report.contains("## Anomaly Summary"));
+        assert!(report.contains("| Total Alerts | 2 |"));
+        assert!(report.contains("| High Severity | 1 |"));
+        assert!(report.contains("| Warning Severity | 0 |"));
+        assert!(report.contains("| Info Severity | 1 |"));
+        assert!(report.contains("| First-Seen Alerts | 1 |"));
+        assert!(report.contains("| Volume Spike Alerts | 1 |"));
+        assert!(report.contains("### Top Anomaly Endpoints"));
+        let high_pos = report.find("| 1 | example.com").expect("high row");
+        let info_pos = report.find("| 2 | 192.0.2.10:443").expect("info row");
+        assert!(high_pos < info_pos);
+        assert!(report.contains("| Total Downloaded | 125.0 KB |"));
+        assert!(report.contains("| Total Uploaded | 250.0 KB |"));
     }
 
     #[test]
