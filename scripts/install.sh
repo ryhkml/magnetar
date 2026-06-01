@@ -145,16 +145,16 @@ verify_install() {
 	source_path="$PROJECT_DIR/target/release/magnetar"
 
 	source_hash="$(sha256sum "$source_path" | awk '{print $1}')"
-	installed_hash="$(sha256sum "$INSTALL_PATH" | awk '{print $1}')"
+	installed_hash="$("${MAGNETAR_SUDO_CMD[@]}" sha256sum "$INSTALL_PATH" | awk '{print $1}')"
 
 	[[ "$source_hash" == "$installed_hash" ]] || magnetar_die "installed binary hash differs from release binary"
 
-	getcap "$INSTALL_PATH" | grep -q 'cap_net_raw=ep' \
+	"${MAGNETAR_SUDO_CMD[@]}" getcap "$INSTALL_PATH" | grep -q 'cap_net_raw=ep' \
 		|| magnetar_die "missing cap_net_raw capability on $INSTALL_PATH"
 
 	magnetar_log "Installed successfully:"
 	ls -l "$INSTALL_PATH"
-	getcap "$INSTALL_PATH"
+	"${MAGNETAR_SUDO_CMD[@]}" getcap "$INSTALL_PATH"
 
 	if [[ "$INSTALL_DAEMON" == true ]]; then
 		systemctl --no-pager --full status magnetar.service || true
