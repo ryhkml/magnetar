@@ -23,10 +23,10 @@ Magnetar is a Linux terminal UI for tracing realtime internet traffic by domain,
 ## Features
 
 - Linux packet capture via `AF_PACKET` raw sockets, no `libpcap` dependency.
-- Automatic interface tracking from the Linux default route, including full-tunnel VPN interfaces such as `wg0` when they become the active default route.
+- Automatic interface tracking that follows the active egress route, including full-tunnel VPN interfaces such as `wg0` — even when their default route lives in a separate policy-routing table (for example, a `wg-quick` tunnel).
 - Ingress and egress are filtered to `PACKET_HOST` and `PACKET_OUTGOING` so broadcast and multicast traffic do not inflate download totals.
 - Daemon mode for boot-time capture plus a TUI viewer mode for live inspection.
-- Realtime table with domain, download rate, upload rate, downloaded total, uploaded total, flow direction, last seen timestamp, and attribution source.
+- Realtime table with endpoint, download rate, upload rate, downloaded total, uploaded total, flow direction, last seen timestamp, and attribution source.
 - Per-row live metadata preview without persisting raw payloads.
 - Domain grouping with parent rows and indented endpoint detail rows.
 - Domain attribution from HTTP `Host`, TLS ClientHello SNI, recent DNS A/AAAA response cache, DNS traffic itself, and raw IP fallback.
@@ -108,7 +108,7 @@ magnetar
 
 `--interface` and `--db` apply to direct capture. When the daemon is active, the TUI reads the daemon snapshot and ignores these flags.
 
-In both user-run and daemon mode, Magnetar follows the active default route. If a full-tunnel VPN becomes the default route, capture moves to the VPN interface on the next interface refresh without resetting counters or history. Magnetar intentionally does not capture every interface at once because doing so can double-count tunnel traffic and the encrypted carrier traffic underneath it.
+In both user-run and daemon mode, Magnetar detects the active egress interface by probing the outbound route, which honors policy routing, so it also follows full-tunnel VPNs whose default route lives in a separate routing table. When such a VPN takes over the default route, capture moves to the VPN interface on the next interface refresh without resetting counters or history. Magnetar intentionally does not capture every interface at once because doing so can double-count tunnel traffic and the encrypted carrier traffic underneath it.
 
 Run against a specific interface:
 
@@ -150,10 +150,11 @@ Membership in the `magnetar` group grants read access to the live daemon snapsho
 
 Systemd hardening score:
 
-```text
+```bash
 systemd-analyze security --offline=yes packaging/systemd/magnetar.service
-Overall exposure level for magnetar.service: 1.6 OK
 ```
+
+> Overall exposure level for magnetar.service: 1.9 OK
 
 Reset daemon history and start from an empty database:
 
