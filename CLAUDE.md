@@ -89,5 +89,6 @@ Packet capture requires Linux capability access. Keep `/usr/bin/magnetar` root-o
 ## Gotchas
 
 - When the daemon socket at `/run/magnetar/` is reachable, the TUI runs in viewer mode and `--interface` / `--db` flags are ignored. Stop the daemon to use direct-capture flags.
+- Auto interface detection (`default_interface` in `src/capture.rs`) first probes the active egress interface via a UDP route lookup (`outbound_interface`), then falls back to `default_route_interface`, which reads `/proc/net/route` (main routing table only). The UDP probe is the only path that sees policy-routed interfaces whose default route lives in a separate table (e.g. WireGuard `wg0` brought up by `wg-quick`). Because of this, `packaging/systemd/magnetar.service` must keep `AF_INET AF_INET6` in `RestrictAddressFamilies`; removing them makes the probe fail under the daemon sandbox and the daemon never switches to such interfaces. `IPAddressDeny=any` still blocks all real IP traffic.
 - `rusqlite` is built with the `bundled` feature, so no system `libsqlite3` is required and SQLite is statically linked.
 - Release builds enable `overflow-checks = true` and `panic = "abort"` (see `Cargo.toml`). Arithmetic overflow panics in release, and panics terminate the process instead of unwinding.

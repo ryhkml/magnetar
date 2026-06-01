@@ -30,7 +30,10 @@ ProtectHostname=true
 RestrictNamespaces=true
 RestrictRealtime=true
 RestrictSUIDSGID=true
-RestrictAddressFamilies=AF_UNIX AF_PACKET AF_NETLINK
+# AF_INET/AF_INET6 are needed by the outbound-interface probe (a UDP
+# route lookup; no packets are sent). IPAddressDeny=any below still
+# blocks all real IP traffic, so the daemon stays network-isolated.
+RestrictAddressFamilies=AF_UNIX AF_PACKET AF_NETLINK AF_INET AF_INET6
 LockPersonality=true
 MemoryDenyWriteExecute=true
 SystemCallArchitectures=native
