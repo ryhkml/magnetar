@@ -222,7 +222,7 @@ impl Ui {
                     Style::new().fg(Color::Green),
                 ),
                 Span::raw(format!(
-                    " | h Help | i Info | f Filter:{} | g Flow:{} | Enter Preview | {}/{}",
+                    " | h Help | f Filter:{} | g Flow:{} | {}/{}",
                     view.watchlist_filter.display_label(),
                     view.flow_filter.display_label(),
                     total_rows.min(selected_index + 1),
@@ -242,7 +242,7 @@ impl Ui {
             frame.render_widget(Paragraph::new(totals_text.as_str()), totals);
 
             if show_help {
-                let area = centered_rect(58, 19, frame.area());
+                let area = centered_rect(58, 20, frame.area());
                 let help = Paragraph::new(help_text())
                     .block(Block::new().title(" Help ").borders(Borders::ALL));
                 frame.render_widget(Clear, area);
@@ -370,6 +370,7 @@ q       Quit
 Up      Move selected row up
 Down    Move selected row down
 Enter   Show payload metadata for selected row
+i       Toggle source info
 d       Sort by download rate
 u       Sort by upload rate
 D       Sort by total downloaded
