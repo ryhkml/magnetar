@@ -610,15 +610,30 @@ impl Tracker {
     }
 
     fn record_metadata(&mut self, packet: &Packet<'_>, endpoint: &Endpoint, wall_time: SystemTime) {
-        let Some(line) = metadata_line(packet, endpoint) else {
-            return;
+        let seen_at = epoch_seconds(wall_time);
+        let line = match interesting_metadata_line(packet, endpoint) {
+            Some(line) => line,
+            None => {
+                // The generic TCP/UDP fallback fires for nearly every packet, yet only 64
+                // events are ever retained. Collapse a burst from the same endpoint within
+                // the same second into one event so the per-packet `format!`/SocketAddr
+                // allocation is skipped on the hot path.
+                if self
+                    .metadata_events
+                    .back()
+                    .is_some_and(|last| last.seen_at == seen_at && last.endpoint == *endpoint)
+                {
+                    return;
+                }
+                generic_metadata_line(packet)
+            }
         };
 
         self.metadata_events.push_back(PayloadMetadataEvent {
             endpoint: endpoint.clone(),
             group_name: group_key(endpoint).display_name,
             display_name: endpoint_display_name(endpoint),
-            seen_at: epoch_seconds(wall_time),
+            seen_at,
             line,
         });
 
@@ -868,7 +883,7 @@ fn epoch_seconds(time: SystemTime) -> u64 {
         .as_secs()
 }
 
-fn metadata_line(packet: &Packet<'_>, endpoint: &Endpoint) -> Option<String> {
+fn interesting_metadata_line(packet: &Packet<'_>, endpoint: &Endpoint) -> Option<String> {
     let direction = direction_label(packet.direction);
 
     if let Some((method, path)) = parse_http_request(packet.payload) {
@@ -914,13 +929,17 @@ fn metadata_line(packet: &Packet<'_>, endpoint: &Endpoint) -> Option<String> {
         }
     }
 
-    Some(format!(
+    None
+}
+
+fn generic_metadata_line(packet: &Packet<'_>) -> String {
+    format!(
         "{} {} remote={} bytes={}",
-        direction,
+        direction_label(packet.direction),
         protocol_label(packet.protocol),
         remote_endpoint(packet),
         packet.byte_len
-    ))
+    )
 }
 
 fn parse_http_request(payload: &[u8]) -> Option<(&'static str, String)> {
@@ -2164,5 +2183,36 @@ mod tests {
             byte_len: payload.len() as u64,
             payload,
         }
+    }
+
+    #[test]
+    fn generic_metadata_collapses_same_endpoint_within_one_second() {
+        let mut tracker = Tracker::new(true);
+        let now = Instant::now();
+        let wall = UNIX_EPOCH + Duration::from_secs(1000);
+        // Plain payload: no HTTP/TLS/DNS attribution, so it takes the generic fallback arm.
+        let pkt = packet(
+            TrafficDirection::Download,
+            [93, 184, 216, 34],
+            443,
+            [192, 168, 1, 10],
+            49152,
+            b"abcde",
+        );
+
+        tracker.record_packet_at(&pkt, now, wall);
+        tracker.record_packet_at(&pkt, now, wall);
+        assert_eq!(
+            tracker.metadata_events().len(),
+            1,
+            "a burst from one endpoint within the same second collapses to one event"
+        );
+
+        tracker.record_packet_at(&pkt, now, wall + Duration::from_secs(1));
+        assert_eq!(
+            tracker.metadata_events().len(),
+            2,
+            "a later second records a fresh event"
+        );
     }
 }

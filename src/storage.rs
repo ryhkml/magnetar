@@ -48,8 +48,8 @@ impl Storage {
 
     pub fn flush(&mut self, rows: &[TrafficSnapshot]) -> rusqlite::Result<()> {
         let tx = self.conn.transaction()?;
-        for row in rows {
-            tx.execute(
+        {
+            let mut statement = tx.prepare_cached(
                 "INSERT INTO traffic_buckets (
                     bucket_start, endpoint_kind, endpoint, attribution_source, protocol,
                     download_bytes, upload_bytes, first_seen, last_seen
@@ -60,7 +60,9 @@ impl Storage {
                     upload_bytes = upload_bytes + excluded.upload_bytes,
                     first_seen = MIN(first_seen, excluded.first_seen),
                     last_seen = MAX(last_seen, excluded.last_seen)",
-                params![
+            )?;
+            for row in rows {
+                statement.execute(params![
                     bucket_start(row.last_seen),
                     endpoint_kind(row.endpoint.kind),
                     row.endpoint.name,
@@ -70,8 +72,8 @@ impl Storage {
                     row.upload_delta as i64,
                     epoch_seconds(row.first_seen),
                     epoch_seconds(row.last_seen),
-                ],
-            )?;
+                ])?;
+            }
         }
         tx.commit()
     }
