@@ -1,7 +1,6 @@
 ---
 name: rust-patterns
-description: Rust implementation, refactoring, review, and performance guidance. Formatting defers to rustfmt (per The Rust Style Guide.pdf); efficiency, allocation, hot-path, binary-size, and footprint guidance lives in references/rust-performance.md. Use when Codex writes, edits, reviews, optimizes, benchmarks, or explains Rust code, modules, macros, traits, impls, generics, match expressions, dependency choices, allocation patterns, hot loops, binary size, monomorphization, or performance tradeoffs. Prioritize stdlib-first design, measured optimization, minimal footprint, and cautious dependency selection.
-model: opus
+description: Rust implementation, refactoring, review, and performance guidance for this repository (stable toolchain, stdlib-first). Use whenever writing, editing, reviewing, optimizing, benchmarking, or explaining Rust code — functions, modules, macros, traits, impls, generics, match expressions, dependency choices, allocation patterns, hot loops, binary size, monomorphization, or performance tradeoffs — even when the request doesn't say "Rust" but touches .rs files or Cargo.toml. Formatting defers to rustfmt (references/rust-style-guide.md); efficiency, allocation, hot-path, and binary-size guidance lives in references/rust-performance.md.
 ---
 
 # Rust Patterns
@@ -12,10 +11,14 @@ model: opus
 2. Use `rustfmt` defaults as the source of formatting truth unless the repository already has an explicit different formatter policy.
 3. Apply the Rust Style Guide rules summarized in [references/rust-style-guide.md](references/rust-style-guide.md), sourced from [assets/The Rust Style Guide.pdf](assets/The%20Rust%20Style%20Guide.pdf), for formatting and naming.
 4. Apply the optimization workflow summarized in [references/rust-performance.md](references/rust-performance.md) when the task touches performance, allocation, throughput, latency, binary size, or hot paths.
-5. Prefer stdlib-first implementations. Reach for `std` APIs, iterators, traits, `Result`, `Option`, ownership, borrowing, and small local functions before adding crates.
-6. Add an external dependency only when `std` would make the implementation materially worse for correctness, security, maintainability, performance, or scope.
-7. When a dependency is justified, choose a popular and maintainable crate with active releases, clear ownership, documentation, license compatibility, and broad ecosystem use. Explain the reason in the final answer or code review.
-8. Verify with the narrowest relevant checks, usually `cargo fmt --check`, `cargo clippy`, `cargo test`, and a benchmark/profile run when performance behavior changed.
+5. Prefer stdlib-first implementations. Reach for `std` APIs, iterators, traits, `Result`, `Option`, ownership, borrowing, and small local functions before adding crates. Route any new or upgraded crate through the Dependency Gate below and explain the choice in the final answer or review.
+6. Verify with the project's checks: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and a benchmark/profile run when performance behavior changed.
+
+## Project Constraints
+
+- Stable toolchain only. Never introduce `#![feature(...)]` or nightly-only syntax; CLAUDE.md's Toolchain section lists known pitfalls (e.g. `if let` guards in match arms on `rustc < 1.94`).
+- The release profile sets `panic = "abort"` and `overflow-checks = true`. Any panic terminates the whole process — including the daemon — and arithmetic overflow panics in release. Avoid `unwrap()`/`expect()` outside tests and use checked/saturating/wrapping arithmetic on untrusted input such as packet bytes.
+- Pair every `unsafe` block with a `// SAFETY:` comment stating the invariant that upholds it.
 
 ## Code Guidance
 

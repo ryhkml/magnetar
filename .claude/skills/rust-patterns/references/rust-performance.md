@@ -53,19 +53,17 @@ Compact checklist for optimization, allocation, hot-path, and binary-footprint w
 
 ## Binary Size and Footprint
 
-- Release-profile knobs that materially shrink binary size, in roughly decreasing impact: `lto = "fat"`, `codegen-units = 1`, `opt-level = "z"` (aggressive size) or `"s"` (size with less perf loss), `strip = "symbols"`, `panic = "abort"`. Combine with measurement; some combinations regress runtime.
+- Release-profile knobs that materially shrink binary size, in roughly decreasing impact: `lto = "fat"`, `codegen-units = 1`, `opt-level = "z"` (aggressive size) or `"s"` (size with less perf loss), `strip = "symbols"`, `panic = "abort"`. This repo already sets `lto = "thin"`, `strip = "symbols"`, `panic = "abort"`, and `overflow-checks = true`; change these only with a before/after measurement, since some combinations regress runtime or compile time.
 - Monomorphization is the largest hidden source of bloat. A generic `fn process<T: Trait>(...)` is compiled per concrete `T`. When the body is large but does not depend on `T` for hot work, split it: a thin generic shim that converts to a non-generic inner function (`fn process_inner(args: &dyn Trait)` or a non-generic helper taking concrete types). One body is emitted; the API stays ergonomic.
 - Prefer `&dyn Trait` or `&mut dyn Trait` at module/API boundaries when the call is not in a tight loop. Reserve generics for hot inner functions where the indirection cost would dominate.
 - Audit dependency `features` in `Cargo.toml`. Default features often pull in heavy transitive code (TLS backends, regex Unicode tables, async runtimes). Disable defaults with `default-features = false` and re-enable only what is used. The repo already pins `rusqlite` with the `bundled` feature for this reason; apply the same scrutiny to new crates.
 - Avoid `#[derive]` you do not use (`Debug`, `Clone`, `serde::Serialize`). Each derive expands to code per type. Add them when first used, not preemptively.
 - Watch large `const` arrays and embedded assets: they land in the binary verbatim. Gate optional resources behind features or load at runtime when they are not on the hot path.
 
-## Inlining, LTO, and Release Settings
+## Inlining
 
 - Do not add `#[inline(always)]` as a reflex. It can bloat code and hurt instruction-cache behavior.
 - Use `#[inline]` sparingly for tiny hot functions, trait-like accessors, or cross-crate functions that commonly receive constant parameters.
-- Consider release LTO when cross-crate inlining could matter and the compile-time cost is acceptable. Benchmark the tradeoff.
-- Consider `panic = "abort"` only for release profiles where losing unwinding behavior is acceptable and benchmarks show a benefit.
 
 ## Review Checklist
 
