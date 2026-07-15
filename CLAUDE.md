@@ -19,6 +19,7 @@ Magnetar is a Linux TUI for tracing realtime network usage by domain, IP, and DN
 - `src/modes.rs` _(binary-local)_: `run_daemon`, `run_user_tui`, `run_viewer`, `ViewerState`, and common UI action handling.
 - `src/watchlist_ctl.rs` _(binary-local)_: watchlist edit ops shared by TUI/daemon/IPC and the `watchlist` CLI subcommand.
 - `scripts/install.sh`: build, install, daemon setup, and reset flow.
+- `scripts/lib/setup.sh`: shared idempotent setup helpers (group, user, capability, systemd unit) sourced by install.sh and future .deb/.rpm maintainer scripts.
 - `scripts/uninstall.sh`: removes binary, daemon unit, data, user, and group (`--yes` to skip prompt).
 - `packaging/systemd/magnetar.service`: daemon unit template (shared by install.sh and .deb/.rpm packaging).
 
