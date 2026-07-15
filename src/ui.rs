@@ -95,6 +95,7 @@ pub struct TrafficView {
 
 impl Ui {
     pub fn enter() -> io::Result<Self> {
+        install_panic_hook();
         enable_raw_mode()?;
         let mut stdout = io::stdout();
         execute!(stdout, EnterAlternateScreen)?;
@@ -555,6 +556,18 @@ impl Ui {
             self.status_message_at = None;
         }
     }
+}
+
+// `panic = "abort"` skips destructors, so `Ui::drop` never runs on panic. A panic hook
+// runs *before* the abort, so it is the only chance to take the terminal out of raw mode
+// and the alternate screen — otherwise the user is left with a broken, invisible prompt.
+fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen);
+        prev(info);
+    }));
 }
 
 impl Drop for Ui {

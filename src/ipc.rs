@@ -5,7 +5,7 @@ use crate::ui::TrafficView;
 use crate::watchlist::{Label, RuleDirection, RuleTarget};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::num::NonZeroU32;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
@@ -16,6 +16,7 @@ use std::time::Duration;
 const IPC_READ_TIMEOUT: Duration = Duration::from_millis(10);
 const IPC_WRITE_TIMEOUT: Duration = Duration::from_millis(10);
 const MAX_CLIENTS_PER_TICK: usize = 8;
+const MAX_IPC_REQUEST_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -88,10 +89,12 @@ impl IpcServer {
         for _ in 0..MAX_CLIENTS_PER_TICK {
             match self.listener.accept() {
                 Ok((mut stream, _)) => {
-                    stream.set_read_timeout(Some(IPC_READ_TIMEOUT))?;
-                    stream.set_write_timeout(Some(IPC_WRITE_TIMEOUT))?;
-                    let request = read_request(&mut stream)?;
-                    write_response(&mut stream, &handle_request(request))?;
+                    // A misbehaving or accidental client (empty request, stalled read,
+                    // disconnect before the response is written) must not take down the
+                    // daemon. Isolate per-connection errors: log and move to the next accept.
+                    if let Err(err) = serve_connection(&mut stream, &mut handle_request) {
+                        eprintln!("warn: dropping IPC connection: {err}");
+                    }
                 }
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(()),
                 Err(err) => return Err(err),
@@ -100,6 +103,16 @@ impl IpcServer {
 
         Ok(())
     }
+}
+
+fn serve_connection<F>(stream: &mut UnixStream, handle_request: &mut F) -> io::Result<()>
+where
+    F: FnMut(IpcRequest) -> IpcServerResponse,
+{
+    stream.set_read_timeout(Some(IPC_READ_TIMEOUT))?;
+    stream.set_write_timeout(Some(IPC_WRITE_TIMEOUT))?;
+    let request = read_request(stream)?;
+    write_response(stream, &handle_request(request))
 }
 
 pub fn fetch_snapshot(path: &Path) -> io::Result<LiveSnapshot> {
@@ -187,7 +200,9 @@ fn send_request(path: &Path, request: &IpcRequest) -> io::Result<String> {
 
 fn read_request(stream: &mut UnixStream) -> io::Result<IpcRequest> {
     let mut request = String::new();
-    BufReader::new(stream.try_clone()?).read_line(&mut request)?;
+    BufReader::new(stream.try_clone()?)
+        .take(MAX_IPC_REQUEST_BYTES)
+        .read_line(&mut request)?;
     serde_json::from_str::<IpcRequest>(&request).map_err(invalid_data)
 }
 

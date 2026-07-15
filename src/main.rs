@@ -2,7 +2,7 @@ mod modes;
 mod runtime;
 mod watchlist_ctl;
 
-use magnetar::cli::Cli;
+use magnetar::cli::{Cli, CliExit};
 use magnetar::ipc::{default_socket_path, fetch_snapshot};
 use std::io::{self, IsTerminal};
 
@@ -16,9 +16,13 @@ fn main() {
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = match Cli::parse() {
         Ok(cli) => cli,
-        Err(message) => {
-            eprintln!("{message}");
+        Err(CliExit::Help(text)) => {
+            println!("{text}");
             return Ok(());
+        }
+        Err(CliExit::Error(message)) => {
+            eprintln!("{message}");
+            std::process::exit(2);
         }
     };
 

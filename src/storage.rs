@@ -8,6 +8,7 @@ use crate::watchlist::{
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::num::NonZeroU32;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
@@ -22,18 +23,32 @@ pub struct Storage {
 
 impl Storage {
     pub fn open(path: Option<PathBuf>) -> rusqlite::Result<Self> {
-        let path = match path {
-            Some(path) => path,
-            None => default_db_path()?,
+        // The default (standalone) path holds sensitive browsing history and must stay
+        // owner-only. An explicit `--db` path is the daemon's group-shared store, governed
+        // by systemd (0770 state dir, UMask=0007), so leave its permissions untouched.
+        let (path, private) = match path {
+            Some(path) => (path, false),
+            None => (default_db_path()?, true),
         };
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))?;
+            if private {
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+                    .map_err(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))?;
+            }
         }
 
         let conn = Connection::open(&path)?;
+        if private {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                .map_err(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))?;
+        }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // The daemon DB is group-writable; a direct `watchlist --db` CLI invocation can
+        // contend with the daemon's 1 s flush. Wait instead of failing immediately on lock.
+        conn.busy_timeout(Duration::from_secs(5))?;
 
         let reports_dir = path
             .parent()

@@ -55,9 +55,18 @@ impl CaptureRuntime {
         }
 
         if self.last_flush.elapsed() >= DB_FLUSH_INTERVAL {
-            if let Err(err) = self.flush() {
-                eprintln!("warn: failed to flush traffic buckets: {err}");
-                return Err(err.into());
+            match self.flush() {
+                Ok(()) => {}
+                // Lock contention (e.g. a concurrent `watchlist --db`) is transient: the
+                // flush rolls back without touching flushed markers, so unflushed deltas
+                // survive and the next tick retries. Don't take the daemon down for it.
+                Err(err) if is_transient_sqlite_error(&err) => {
+                    eprintln!("warn: traffic flush deferred (database busy): {err}");
+                }
+                Err(err) => {
+                    eprintln!("warn: failed to flush traffic buckets: {err}");
+                    return Err(err.into());
+                }
             }
             self.last_flush = Instant::now();
         }
@@ -119,6 +128,17 @@ impl CaptureRuntime {
     pub fn flush(&mut self) -> rusqlite::Result<()> {
         self.tracker.flush(&mut self.storage)
     }
+}
+
+fn is_transient_sqlite_error(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(e, _)
+            if matches!(
+                e.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
 }
 
 pub(crate) fn refresh_capture(

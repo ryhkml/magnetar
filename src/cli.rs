@@ -8,6 +8,19 @@ pub struct Cli {
     pub command: Option<Command>,
 }
 
+/// Outcome of a failed `Cli::parse`: `--help` is a success the caller prints to stdout and
+/// exits 0; everything else is an error printed to stderr with a non-zero exit.
+pub enum CliExit {
+    Help(String),
+    Error(String),
+}
+
+impl From<String> for CliExit {
+    fn from(message: String) -> Self {
+        CliExit::Error(message)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Command {
     WatchlistAdd {
@@ -25,7 +38,7 @@ pub enum Command {
 }
 
 impl Cli {
-    pub fn parse() -> Result<Self, String> {
+    pub fn parse() -> Result<Self, CliExit> {
         let mut cli = Self::default();
         let mut args = env::args().skip(1).peekable();
 
@@ -43,11 +56,16 @@ impl Cli {
                             .ok_or_else(|| "--db requires a value".to_string())?,
                     ));
                 }
-                "--help" | "-h" => return Err(Self::help()),
+                "--help" | "-h" => return Err(CliExit::Help(Self::help())),
                 "watchlist" => {
                     cli.command = Some(parse_watchlist(&mut args)?);
                 }
-                other => return Err(format!("unknown argument: {other}\n\n{}", Self::help())),
+                other => {
+                    return Err(CliExit::Error(format!(
+                        "unknown argument: {other}\n\n{}",
+                        Self::help()
+                    )));
+                }
             }
         }
 
