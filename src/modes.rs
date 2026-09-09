@@ -1,8 +1,7 @@
 use crate::runtime::CaptureRuntime;
 use crate::watchlist_ctl::{
-    add_watchlist_label_for_selected_row, add_watchlist_label_via_ipc,
-    handle_watchlist_ipc_request, remove_watchlist_rule_for_selected_row,
-    remove_watchlist_rule_via_ipc,
+    add_watchlist_label_for_row, add_watchlist_label_via_ipc, handle_watchlist_ipc_request,
+    remove_watchlist_rule_for_row, remove_watchlist_rule_via_ipc,
 };
 use magnetar::cli::Cli;
 use magnetar::ipc::{
@@ -14,9 +13,31 @@ use magnetar::ui::{TrafficView, Ui, UiAction};
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const TUI_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const SELECTION_LOST: &str = "Selected row is no longer listed; press again";
+
+static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_shutdown_signal(_signal: libc::c_int) {
+    SHUTDOWN.store(true, Ordering::Relaxed);
+}
+
+/// Ask for SIGTERM/SIGINT to set a flag instead of killing the process outright, so the
+/// daemon can flush the counters accumulated since the last 1 s tick before it exits.
+fn install_shutdown_handler() {
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        // SAFETY: the handler only stores into a static AtomicBool, which is async-signal-safe.
+        unsafe {
+            libc::signal(
+                signal,
+                on_shutdown_signal as *const () as libc::sighandler_t,
+            )
+        };
+    }
+}
 
 fn stdin_fd() -> RawFd {
     io::stdin().as_raw_fd()
@@ -47,8 +68,9 @@ pub(crate) fn run_daemon(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let server = IpcServer::bind(&socket_path)?;
     let mut runtime = CaptureRuntime::new(cli.interface, cli.db_path, false)?;
     let listener_fd = server.raw_fd();
+    install_shutdown_handler();
 
-    loop {
+    while !SHUTDOWN.load(Ordering::Relaxed) {
         runtime.run_periodics()?;
 
         let mut pfds = [
@@ -98,6 +120,10 @@ pub(crate) fn run_daemon(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             runtime.drain_packets()?;
         }
     }
+
+    eprintln!("info: shutting down; flushing traffic buckets");
+    runtime.flush()?;
+    Ok(())
 }
 
 pub(crate) fn run_user_tui(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
@@ -134,11 +160,13 @@ pub(crate) fn run_user_tui(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
 
-        if pfds[0].revents & libc::POLLIN != 0
+        let mut quit = false;
+        while pfds[0].revents & libc::POLLIN != 0
             && let Some(action) = ui.poll_action(Duration::ZERO)?
         {
             if let Some(should_quit) = handle_common_ui_action(&mut ui, action) {
                 if should_quit {
+                    quit = true;
                     break;
                 }
                 ui.draw(&mut runtime.tracker, &runtime.capture.status())?;
@@ -173,25 +201,23 @@ pub(crate) fn run_user_tui(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     UiAction::SetWatchlistLabel(label) => {
                         let rows = runtime.tracker.rows(Instant::now());
                         let direction = runtime.tracker.flow_filter().rule_direction();
-                        let message = add_watchlist_label_for_selected_row(
-                            &mut runtime,
-                            &rows,
-                            ui.selected_index(),
-                            label,
-                            direction,
-                        )
-                        .unwrap_or_else(|err| err);
+                        let message = match ui.selected_row(&rows) {
+                            Some(row) => {
+                                add_watchlist_label_for_row(&mut runtime, row, label, direction)
+                                    .unwrap_or_else(|err| err)
+                            }
+                            None => SELECTION_LOST.to_string(),
+                        };
                         ui.set_status_message(message);
                         true
                     }
                     UiAction::RemoveWatchlistRule => {
                         let rows = runtime.tracker.rows(Instant::now());
-                        let message = remove_watchlist_rule_for_selected_row(
-                            &mut runtime,
-                            &rows,
-                            ui.selected_index(),
-                        )
-                        .unwrap_or_else(|err| err);
+                        let message = match ui.selected_row(&rows) {
+                            Some(row) => remove_watchlist_rule_for_row(&mut runtime, row)
+                                .unwrap_or_else(|err| err),
+                            None => SELECTION_LOST.to_string(),
+                        };
                         ui.set_status_message(message);
                         true
                     }
@@ -205,6 +231,10 @@ pub(crate) fn run_user_tui(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     last_draw = Instant::now();
                 }
             }
+        }
+
+        if quit {
+            break;
         }
 
         if nfds == 2 && pfds[1].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0 {
@@ -239,11 +269,13 @@ pub(crate) fn run_viewer(socket_path: PathBuf) -> Result<(), Box<dyn std::error:
             continue;
         }
 
-        if pfds[0].revents & libc::POLLIN != 0
+        let mut quit = false;
+        while pfds[0].revents & libc::POLLIN != 0
             && let Some(action) = ui.poll_action(Duration::ZERO)?
         {
             if let Some(should_quit) = handle_common_ui_action(&mut ui, action) {
                 if should_quit {
+                    quit = true;
                     break;
                 }
                 ui.draw_view(&view)?;
@@ -277,14 +309,16 @@ pub(crate) fn run_viewer(socket_path: PathBuf) -> Result<(), Box<dyn std::error:
                     }
                     UiAction::SetWatchlistLabel(label) => {
                         let message = if state.watchlist_editing {
-                            add_watchlist_label_via_ipc(
-                                &socket_path,
-                                &view.rows,
-                                ui.selected_index(),
-                                label,
-                                state.flow_filter.rule_direction(),
-                            )
-                            .unwrap_or_else(|err| err)
+                            match ui.selected_row(&view.rows) {
+                                Some(row) => add_watchlist_label_via_ipc(
+                                    &socket_path,
+                                    row,
+                                    label,
+                                    state.flow_filter.rule_direction(),
+                                )
+                                .unwrap_or_else(|err| err),
+                                None => SELECTION_LOST.to_string(),
+                            }
                         } else {
                             "Daemon does not support watchlist editing".to_string()
                         };
@@ -294,12 +328,11 @@ pub(crate) fn run_viewer(socket_path: PathBuf) -> Result<(), Box<dyn std::error:
                     }
                     UiAction::RemoveWatchlistRule => {
                         let message = if state.watchlist_editing {
-                            remove_watchlist_rule_via_ipc(
-                                &socket_path,
-                                &view.rows,
-                                ui.selected_index(),
-                            )
-                            .unwrap_or_else(|err| err)
+                            match ui.selected_row(&view.rows) {
+                                Some(row) => remove_watchlist_rule_via_ipc(&socket_path, row)
+                                    .unwrap_or_else(|err| err),
+                                None => SELECTION_LOST.to_string(),
+                            }
                         } else {
                             "Daemon does not support watchlist editing".to_string()
                         };
@@ -318,6 +351,10 @@ pub(crate) fn run_viewer(socket_path: PathBuf) -> Result<(), Box<dyn std::error:
                     last_draw = Instant::now();
                 }
             }
+        }
+
+        if quit {
+            break;
         }
 
         if last_draw.elapsed() >= TUI_REFRESH_INTERVAL {

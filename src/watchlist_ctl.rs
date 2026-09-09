@@ -7,34 +7,30 @@ use magnetar::ipc::{
     send_watchlist_set,
 };
 use magnetar::storage::Storage;
-use magnetar::tracker::TrafficRow;
+use magnetar::tracker::{TrafficRow, parse_ip_endpoint};
 use magnetar::watchlist::{
-    Label, Rule, RuleDirection, RuleTarget, WatchlistEngine, parse_protocol, parse_target,
+    Label, RuleDirection, RuleTarget, WatchlistEngine, WatchlistRuleSnapshot, parse_protocol,
+    parse_target,
 };
 use std::io;
-use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub(crate) fn add_watchlist_label_for_selected_row(
+pub(crate) fn add_watchlist_label_for_row(
     runtime: &mut CaptureRuntime,
-    rows: &[TrafficRow],
-    selected_index: usize,
+    row: &TrafficRow,
     label: Label,
     direction: Option<RuleDirection>,
 ) -> Result<String, String> {
-    let row = selected_row(rows, selected_index)?;
     let target = watchlist_target_for_row(row)?;
     set_watchlist_rule(runtime, &target, label, None, direction)
 }
 
-pub(crate) fn remove_watchlist_rule_for_selected_row(
+pub(crate) fn remove_watchlist_rule_for_row(
     runtime: &mut CaptureRuntime,
-    rows: &[TrafficRow],
-    selected_index: usize,
+    row: &TrafficRow,
 ) -> Result<String, String> {
-    let row = selected_row(rows, selected_index)?;
     let Some(matched) = row.watchlist_label else {
         return Err("Selected row has no watchlist rule".to_string());
     };
@@ -43,12 +39,10 @@ pub(crate) fn remove_watchlist_rule_for_selected_row(
 
 pub(crate) fn add_watchlist_label_via_ipc(
     socket_path: &Path,
-    rows: &[TrafficRow],
-    selected_index: usize,
+    row: &TrafficRow,
     label: Label,
     direction: Option<RuleDirection>,
 ) -> Result<String, String> {
-    let row = selected_row(rows, selected_index)?;
     let target = watchlist_target_for_row(row)?;
     edit_response_message(send_watchlist_set(
         socket_path,
@@ -61,10 +55,8 @@ pub(crate) fn add_watchlist_label_via_ipc(
 
 pub(crate) fn remove_watchlist_rule_via_ipc(
     socket_path: &Path,
-    rows: &[TrafficRow],
-    selected_index: usize,
+    row: &TrafficRow,
 ) -> Result<String, String> {
-    let row = selected_row(rows, selected_index)?;
     let Some(matched) = row.watchlist_label else {
         return Err("Selected row has no watchlist rule".to_string());
     };
@@ -157,11 +149,6 @@ fn edit_error(message: String) -> IpcEditResponse {
     IpcEditResponse { ok: false, message }
 }
 
-fn selected_row(rows: &[TrafficRow], selected_index: usize) -> Result<&TrafficRow, String> {
-    rows.get(selected_index)
-        .ok_or_else(|| "No row selected".to_string())
-}
-
 fn reload_watchlist(runtime: &mut CaptureRuntime) -> Result<(), String> {
     let engine = WatchlistEngine::from_rules(
         runtime
@@ -182,26 +169,13 @@ fn watchlist_target_for_row(row: &TrafficRow) -> Result<RuleTarget, String> {
         EndpointKind::Domain => RuleTarget::from_storage("exact_domain", &row.endpoint.name)
             .map_err(|err| format!("Invalid domain target: {err}")),
         EndpointKind::Ip => {
-            let ip = ip_addr_from_endpoint_name(&row.endpoint.name)
+            let ip = parse_ip_endpoint(&row.endpoint.name)
+                .map(|endpoint| endpoint.addr)
                 .ok_or_else(|| format!("Invalid IP target '{}'", row.display_name))?;
             Ok(RuleTarget::ExactIp(ip))
         }
         EndpointKind::Dns => Err("DNS traffic rows cannot be labeled".to_string()),
     }
-}
-
-fn ip_addr_from_endpoint_name(name: &str) -> Option<IpAddr> {
-    if let Ok(socket) = name.parse::<SocketAddr>() {
-        return Some(socket.ip());
-    }
-    if let Ok(ip) = name.parse::<IpAddr>() {
-        return Some(ip);
-    }
-    let (addr, port) = name.rsplit_once(':')?;
-    if !port.chars().all(|ch| ch.is_ascii_digit()) {
-        return None;
-    }
-    addr.parse().ok()
 }
 
 pub(crate) fn run_watchlist_command(
@@ -267,12 +241,28 @@ pub(crate) fn run_watchlist_command(
                 })?),
                 None => None,
             };
-            let storage = Storage::open(db_path)?;
-            let rules = storage.list_watchlist_rules()?;
-            print_rules(rules.into_iter().filter(|rule| match filter {
-                Some(label) => rule.label == label,
-                None => true,
-            }));
+            // `add` and `rm` already route through the daemon when no `--db` is given.
+            // Without the same branch here, `list` would read (and create) the caller's own
+            // database and report "no rules" for every rule the daemon holds.
+            let daemon_rules = if db_path.is_none() {
+                try_daemon_watchlist_rules()?
+            } else {
+                None
+            };
+            let rules = match daemon_rules {
+                Some(rules) => rules,
+                None => Storage::open(db_path)?
+                    .list_watchlist_rules()?
+                    .iter()
+                    .map(WatchlistRuleSnapshot::from)
+                    .collect(),
+            };
+            print_rules(
+                rules
+                    .into_iter()
+                    .filter(|rule| filter.is_none_or(|label| rule.label == Some(label)))
+                    .collect(),
+            );
         }
         Command::WatchlistRm { id } => {
             let id = NonZeroU32::new(id).ok_or_else(|| io::Error::other("invalid id 0"))?;
@@ -319,6 +309,19 @@ fn try_daemon_watchlist_set(
     }
 }
 
+fn try_daemon_watchlist_rules()
+-> Result<Option<Vec<WatchlistRuleSnapshot>>, Box<dyn std::error::Error>> {
+    match fetch_snapshot(&default_socket_path()) {
+        Ok(snapshot) if snapshot.watchlist_editing => Ok(Some(snapshot.watchlist_rules)),
+        Ok(_) => Err(io::Error::other(
+            "daemon does not support watchlist editing; stop daemon or upgrade it",
+        )
+        .into()),
+        Err(err) if daemon_unavailable(&err) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
 fn try_daemon_watchlist_remove(
     rule_id: NonZeroU32,
 ) -> Result<Option<IpcEditResponse>, Box<dyn std::error::Error>> {
@@ -345,9 +348,8 @@ fn print_edit_response(response: IpcEditResponse) {
     }
 }
 
-fn print_rules<I: IntoIterator<Item = Rule>>(rules: I) {
-    let collected: Vec<Rule> = rules.into_iter().collect();
-    if collected.is_empty() {
+fn print_rules(rules: Vec<WatchlistRuleSnapshot>) {
+    if rules.is_empty() {
         println!("no rules");
         return;
     }
@@ -355,22 +357,14 @@ fn print_rules<I: IntoIterator<Item = Rule>>(rules: I) {
         "{:>4}  {:<14}  {:<40}  {:<8}  PROTO",
         "ID", "KIND", "TARGET", "LABEL"
     );
-    for rule in collected {
-        let proto = rule
-            .protocol
-            .map(|p| match p {
-                magnetar::packet::IpProtocol::Tcp => "tcp",
-                magnetar::packet::IpProtocol::Udp => "udp",
-                magnetar::packet::IpProtocol::Other(_) => "other",
-            })
-            .unwrap_or("-");
+    for rule in rules {
         println!(
             "{:>4}  {:<14}  {:<40}  {:<8}  {}",
             rule.id.get(),
-            rule.target.kind_str(),
-            rule.target.value_str(),
-            rule.label.as_str(),
-            proto,
+            rule.target_kind,
+            rule.target_value,
+            rule.label.map(Label::as_str).unwrap_or("-"),
+            rule.protocol.as_deref().unwrap_or("-"),
         );
     }
 }

@@ -5,7 +5,7 @@ use crate::ui::TrafficView;
 use crate::watchlist::{Label, RuleDirection, RuleTarget};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::num::NonZeroU32;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
@@ -207,16 +207,21 @@ fn read_request(stream: &mut UnixStream) -> io::Result<IpcRequest> {
 }
 
 fn write_response(stream: &mut UnixStream, response: &IpcServerResponse) -> io::Result<()> {
+    // `serde_json::to_writer` issues one `write` call per JSON token and a `UnixStream` has
+    // no buffer of its own, so an unbuffered snapshot costs ~224k syscalls (~270 ms for a
+    // 640 KB snapshot). The daemon is single-threaded, so that is time the capture socket is
+    // not being drained; buffering cuts it to ~80 syscalls and ~2 ms.
+    let mut writer = BufWriter::new(stream);
     match response {
         IpcServerResponse::Snapshot(snapshot) => {
-            serde_json::to_writer(&mut *stream, snapshot).map_err(invalid_data)?;
+            serde_json::to_writer(&mut writer, snapshot).map_err(invalid_data)?;
         }
         IpcServerResponse::Edit(response) => {
-            serde_json::to_writer(&mut *stream, response).map_err(invalid_data)?;
+            serde_json::to_writer(&mut writer, response).map_err(invalid_data)?;
         }
     }
-    stream.write_all(b"\n")?;
-    stream.flush()
+    writer.write_all(b"\n")?;
+    writer.flush()
 }
 
 fn invalid_data(err: impl std::error::Error + Send + Sync + 'static) -> io::Error {

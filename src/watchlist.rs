@@ -2,7 +2,7 @@ use crate::attribution::{Endpoint, EndpointKind};
 use crate::packet::{IpProtocol, TrafficDirection};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::num::NonZeroU32;
 use std::time::SystemTime;
 
@@ -119,6 +119,12 @@ pub struct WatchlistRuleSnapshot {
     pub id: NonZeroU32,
     pub target_kind: String,
     pub target_value: String,
+    // Optional so a snapshot from an older daemon, which does not send this field, still
+    // deserializes.
+    // Without that, `watchlist list` and the viewer TUI both fail outright in the window
+    // between installing a new binary and restarting the service.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<Label>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -131,6 +137,7 @@ impl From<&Rule> for WatchlistRuleSnapshot {
             id: rule.id,
             target_kind: rule.target.kind_str().to_string(),
             target_value: rule.target.value_str(),
+            label: Some(rule.label),
             protocol: rule.protocol.map(protocol_storage_key).map(str::to_string),
             direction: rule.direction,
         }
@@ -217,8 +224,7 @@ impl WatchlistEngine {
                 self.match_endpoint_direction(endpoint, TrafficDirection::Upload),
             ]
             .into_iter()
-            .flatten()
-            .collect(),
+            .flatten(),
         )
     }
 
@@ -337,7 +343,16 @@ impl WatchlistEngine {
     }
 }
 
-fn resolve_candidates(candidates: Vec<MatchedLabel>) -> Option<MatchedLabel> {
+/// Pick the winning label: highest specificity, then drop `Ignored` unless it is alone, then
+/// `Watched` before `Trusted` before `Ignored`.
+///
+/// This is the single definition of that order. It was previously written out three times —
+/// here, in the tracker, and again as `label_rank` in the storage reports — which is three
+/// places to keep in step.
+pub fn resolve_candidates<I: IntoIterator<Item = MatchedLabel>>(
+    candidates: I,
+) -> Option<MatchedLabel> {
+    let candidates: Vec<MatchedLabel> = candidates.into_iter().collect();
     let max_score = candidates.iter().map(|c| c.specificity).max()?;
     let tied: Vec<MatchedLabel> = candidates
         .into_iter()
@@ -353,11 +368,16 @@ fn resolve_candidates(candidates: Vec<MatchedLabel>) -> Option<MatchedLabel> {
         tied
     };
 
-    pool.into_iter().min_by_key(|c| match c.label {
-        Label::Watched => 0u8,
+    pool.into_iter().min_by_key(|c| label_rank(c.label))
+}
+
+/// Precedence of a label when two rules tie on specificity. Lower wins.
+pub fn label_rank(label: Label) -> u8 {
+    match label {
+        Label::Watched => 0,
         Label::Trusted => 1,
         Label::Ignored => 2,
-    })
+    }
 }
 
 fn label_count(domain: &str) -> usize {
@@ -379,10 +399,7 @@ fn endpoint_ip(endpoint: &Endpoint) -> Option<IpAddr> {
     if endpoint.kind != EndpointKind::Ip {
         return None;
     }
-    if let Ok(socket) = endpoint.name.parse::<SocketAddr>() {
-        return Some(socket.ip());
-    }
-    endpoint.name.parse::<IpAddr>().ok()
+    crate::tracker::parse_ip_endpoint(&endpoint.name).map(|endpoint| endpoint.addr)
 }
 
 fn mask_v4(prefix_len: u8) -> u32 {

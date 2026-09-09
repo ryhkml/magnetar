@@ -99,6 +99,8 @@ struct ConnectionEntry {
 struct PendingPayload {
     payload: Vec<u8>,
     seen_at: Instant,
+    /// Set once the cap is hit without finding a host, so the connection stops re-buffering.
+    gave_up: bool,
 }
 
 impl Attributor {
@@ -155,12 +157,6 @@ impl Attributor {
         endpoint
     }
 
-    pub fn previous_endpoint_for(&self, key: &ConnectionKey) -> Option<Endpoint> {
-        self.connections
-            .get(key)
-            .map(|entry| entry.endpoint.clone())
-    }
-
     pub fn forget_connections_for_endpoint(&mut self, endpoint: &Endpoint) {
         self.connections
             .retain(|_, entry| &entry.endpoint != endpoint);
@@ -195,8 +191,12 @@ impl Attributor {
             .or_insert(PendingPayload {
                 payload: Vec::new(),
                 seen_at: now,
+                gave_up: false,
             });
         entry.seen_at = now;
+        if entry.gave_up {
+            return None;
+        }
 
         let remaining = MAX_PENDING_PAYLOAD.saturating_sub(entry.payload.len());
         entry
@@ -217,7 +217,12 @@ impl Attributor {
         }
 
         if entry.payload.len() >= MAX_PENDING_PAYLOAD {
-            self.pending_payloads.remove(&key);
+            // Give up on this connection rather than dropping the entry.
+            // Dropping it let the next packet start a fresh 8 KB accumulation and repeat
+            // that for the life of a long upload, re-scanning the buffer every time; the
+            // marker costs nothing and the TTL or the cap still reclaims it.
+            entry.gave_up = true;
+            entry.payload = Vec::new();
         }
 
         None
@@ -409,7 +414,10 @@ pub fn parse_http_host(payload: &[u8]) -> Option<String> {
         return None;
     }
 
-    let headers = std::str::from_utf8(payload).ok()?;
+    // Decode only the header block.
+    // A POST/PUT/PATCH body shares the first segment often enough, and one non-UTF-8 byte in
+    // it used to discard the whole request, losing the Host for the rest of the connection.
+    let headers = std::str::from_utf8(http_header_block(payload)).ok()?;
     for line in headers.lines() {
         let Some((name, value)) = line.split_once(':') else {
             continue;
@@ -423,6 +431,16 @@ pub fn parse_http_host(payload: &[u8]) -> Option<String> {
     }
 
     None
+}
+
+/// The bytes up to the blank line that ends an HTTP request head, or all of them when the
+/// head is still incomplete.
+pub fn http_header_block(payload: &[u8]) -> &[u8] {
+    payload
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|end| &payload[..end])
+        .unwrap_or(payload)
 }
 
 pub fn parse_tls_sni(payload: &[u8]) -> Option<String> {
@@ -572,30 +590,6 @@ mod tests {
     }
 
     #[test]
-    fn previous_endpoint_returns_last_attributed_endpoint() {
-        let mut attributor = Attributor::default();
-        let now = Instant::now();
-        let packet = Packet {
-            protocol: IpProtocol::Tcp,
-            source: IpAddr::from([192, 168, 1, 10]),
-            destination: IpAddr::from([93, 184, 216, 34]),
-            source_port: Some(49152),
-            destination_port: Some(443),
-            direction: TrafficDirection::Upload,
-            byte_len: 0,
-            payload: b"",
-        };
-        let key = packet.connection_key().unwrap();
-        assert!(attributor.previous_endpoint_for(&key).is_none());
-
-        let first = attributor.attribute(&packet, now);
-        assert_eq!(
-            attributor.previous_endpoint_for(&key).as_ref(),
-            Some(&first)
-        );
-    }
-
-    #[test]
     fn prunes_stale_connections_after_ttl() {
         let mut attributor = Attributor::default();
         let start = Instant::now();
@@ -726,6 +720,54 @@ mod tests {
         }
         evict_oldest_entries(&mut map, 50, |seen_at| *seen_at);
         assert_eq!(map.len(), 10);
+    }
+
+    #[test]
+    fn http_host_survives_a_non_utf8_request_body() {
+        let mut request =
+            b"POST /x HTTP/1.1\r\nHost: example.com\r\nContent-Length: 2\r\n\r\n".to_vec();
+        request.extend_from_slice(&[0xff, 0xfe]);
+
+        assert_eq!(parse_http_host(&request).as_deref(), Some("example.com"));
+    }
+
+    #[test]
+    fn pending_payload_stops_rebuffering_once_it_gives_up() {
+        let mut attributor = Attributor::default();
+        let now = Instant::now();
+        let chunk = vec![0x41u8; 2 * 1024];
+        let packet = tcp_packet(&chunk, TrafficDirection::Upload);
+        let key = packet.connection_key().unwrap();
+
+        // Four chunks fill the 8 KB cap without ever yielding a host.
+        for _ in 0..4 {
+            assert!(
+                attributor
+                    .attribute_pending_payload(&packet, key.clone(), now)
+                    .is_none()
+            );
+        }
+        let entry = attributor.pending_payloads.get(&key).unwrap();
+        assert!(
+            entry.gave_up,
+            "the cap must mark the connection, not drop it"
+        );
+        assert!(
+            entry.payload.is_empty(),
+            "the buffer is released on give-up"
+        );
+
+        // Further packets must not start a fresh accumulation.
+        for _ in 0..4 {
+            assert!(
+                attributor
+                    .attribute_pending_payload(&packet, key.clone(), now)
+                    .is_none()
+            );
+        }
+        let entry = attributor.pending_payloads.get(&key).unwrap();
+        assert!(entry.gave_up);
+        assert!(entry.payload.is_empty());
     }
 
     #[test]

@@ -82,6 +82,10 @@ impl PreviewTarget {
             && self.display_name == row.display_name
             && self.endpoint == row.endpoint
     }
+
+    fn find<'a>(&self, rows: &'a [TrafficRow]) -> Option<&'a TrafficRow> {
+        rows.iter().find(|row| self.matches(row))
+    }
 }
 
 pub struct TrafficView {
@@ -538,8 +542,16 @@ impl Ui {
         self.preview_target = Some(target);
     }
 
-    pub fn selected_index(&self) -> usize {
-        self.selected_index
+    /// The row the user is actually looking at, resolved by identity instead of by position.
+    ///
+    /// `selected_index` only means anything for the row set that was last drawn.
+    /// Rows are rebuilt and re-sorted on every redraw — the default sort is a live rate, and
+    /// a newly seen domain inserts a whole group — so indexing a freshly built list with it
+    /// can land on a different endpoint than the highlighted one.
+    /// Returning `None` when the row is gone is the safe outcome for an action that writes a
+    /// watchlist rule with no confirmation step: refuse rather than guess.
+    pub fn selected_row<'a>(&self, rows: &'a [TrafficRow]) -> Option<&'a TrafficRow> {
+        self.selected_target.as_ref()?.find(rows)
     }
 
     pub fn set_status_message(&mut self, message: impl Into<String>) {
@@ -971,6 +983,7 @@ mod tests {
                 id: NonZeroU32::new(7).unwrap(),
                 target_kind: "exact_domain".to_string(),
                 target_value: "api.example.com".to_string(),
+                label: Some(Label::Watched),
                 protocol: Some("tcp".to_string()),
                 direction: None,
             }],
@@ -997,6 +1010,27 @@ mod tests {
             truncate_domain_display_name("api.anthropic.com"),
             "api.anthropic.com"
         );
+    }
+
+    #[test]
+    fn selected_target_follows_its_row_when_the_table_is_resorted() {
+        let drawn = [
+            traffic_row("busy.example.com", false, 900, 0),
+            traffic_row("quiet.example.com", false, 100, 0),
+        ];
+        // The user highlights the second row, then rates change and the list is rebuilt in
+        // the opposite order before the keypress is handled.
+        let target = PreviewTarget::from_row(&drawn[1]);
+        let resorted = vec![drawn[1].clone(), drawn[0].clone()];
+
+        assert_eq!(resorted[1].display_name, "busy.example.com");
+        assert_eq!(
+            target.find(&resorted).map(|row| row.display_name.as_str()),
+            Some("quiet.example.com"),
+            "the highlighted endpoint must win over whatever now sits at that index"
+        );
+        // A row that left the table refuses rather than resolving to a neighbour.
+        assert!(target.find(&drawn[..1]).is_none());
     }
 
     fn traffic_row(

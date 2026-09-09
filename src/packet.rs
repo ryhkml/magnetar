@@ -124,9 +124,13 @@ fn parse_ipv4(packet: &[u8], direction: PacketDirection) -> Option<Packet<'_>> {
         return None;
     }
 
+    // Only the first fragment carries a transport header.
+    // In a later fragment those bytes are payload, so parsing them yields invented ports and
+    // an endpoint named after them; count the bytes but claim no ports.
+    let is_first_fragment = u16::from_be_bytes([packet[6], packet[7]]) & 0x1fff == 0;
     let protocol = match packet[9] {
-        6 => IpProtocol::Tcp,
-        17 => IpProtocol::Udp,
+        6 if is_first_fragment => IpProtocol::Tcp,
+        17 if is_first_fragment => IpProtocol::Udp,
         other => IpProtocol::Other(other),
     };
     let source = IpAddr::from([packet[12], packet[13], packet[14], packet[15]]);
@@ -154,7 +158,8 @@ fn parse_ipv6(packet: &[u8], direction: PacketDirection) -> Option<Packet<'_>> {
         return None;
     }
 
-    let protocol = match packet[6] {
+    let (next_header, transport_offset) = walk_ipv6_extensions(&packet[..total_len]);
+    let protocol = match next_header {
         6 => IpProtocol::Tcp,
         17 => IpProtocol::Udp,
         other => IpProtocol::Other(other),
@@ -163,7 +168,7 @@ fn parse_ipv6(packet: &[u8], direction: PacketDirection) -> Option<Packet<'_>> {
     source.copy_from_slice(&packet[8..24]);
     let mut destination = [0; 16];
     destination.copy_from_slice(&packet[24..40]);
-    let transport = &packet[40..total_len];
+    let transport = &packet[transport_offset..total_len];
 
     build_packet(
         protocol,
@@ -173,6 +178,62 @@ fn parse_ipv6(packet: &[u8], direction: PacketDirection) -> Option<Packet<'_>> {
         total_len as u64,
         transport,
     )
+}
+
+// Walk the IPv6 extension header chain to the transport header.
+// Without this, any packet carrying hop-by-hop, routing, destination or fragment options
+// classifies as `IpProtocol::Other(ext)` and loses its ports and payload.
+// Returns the final next-header value and the offset just past the chain; a truncated or
+// over-long chain stops the walk and reports the extension type it stopped on, which keeps
+// the bytes counted while claiming no ports.
+fn walk_ipv6_extensions(packet: &[u8]) -> (u8, usize) {
+    const HOP_BY_HOP: u8 = 0;
+    const ROUTING: u8 = 43;
+    const FRAGMENT: u8 = 44;
+    const DESTINATION_OPTIONS: u8 = 60;
+    const MOBILITY: u8 = 135;
+    const FRAGMENT_HEADER_LEN: usize = 8;
+    const MAX_EXTENSION_HEADERS: usize = 8;
+
+    let mut next_header = packet[6];
+    let mut offset = 40;
+
+    for _ in 0..MAX_EXTENSION_HEADERS {
+        let length = match next_header {
+            // A non-first fragment holds payload, not a transport header, so stop here and
+            // let it count as `Other` rather than inventing ports out of the payload.
+            FRAGMENT => {
+                let Some(fragment_offset) = packet.get(offset + 2..offset + 4) else {
+                    return (next_header, offset);
+                };
+                let fragment_offset =
+                    u16::from_be_bytes([fragment_offset[0], fragment_offset[1]]) & 0xfff8;
+                if fragment_offset != 0 {
+                    return (FRAGMENT, offset);
+                }
+                FRAGMENT_HEADER_LEN
+            }
+            HOP_BY_HOP | ROUTING | DESTINATION_OPTIONS | MOBILITY => match packet.get(offset + 1) {
+                Some(units) => (usize::from(*units) + 1) * 8,
+                None => return (next_header, offset),
+            },
+            _ => return (next_header, offset),
+        };
+
+        let Some(header) = packet.get(offset) else {
+            return (next_header, offset);
+        };
+        let Some(end) = offset
+            .checked_add(length)
+            .filter(|end| *end <= packet.len())
+        else {
+            return (next_header, offset);
+        };
+        next_header = *header;
+        offset = end;
+    }
+
+    (next_header, offset)
 }
 
 fn build_packet<'a>(
@@ -328,6 +389,78 @@ mod tests {
         assert_eq!(parsed.source_port, Some(12345));
         assert_eq!(parsed.destination_port, Some(53));
         assert_eq!(parsed.byte_len, 52);
+    }
+
+    #[test]
+    fn later_ipv4_fragments_claim_no_ports() {
+        let mut frame = ipv4_tcp_frame(b"payload-bytes-not-a-tcp-header-------");
+        // Fragment offset 1 (8 bytes in): these bytes are body, not a transport header.
+        frame[14 + 6..14 + 8].copy_from_slice(&0x0001u16.to_be_bytes());
+
+        let packet = Packet::parse(&frame, PacketDirection::Outgoing, LinkLayer::Ethernet).unwrap();
+
+        assert_eq!(packet.protocol, IpProtocol::Other(6));
+        assert_eq!(packet.source_port, None);
+        assert_eq!(packet.destination_port, None);
+        // The bytes still count against the remote address.
+        assert_eq!(packet.byte_len, 20 + 20 + 37);
+    }
+
+    #[test]
+    fn first_ipv4_fragment_still_parses_its_transport_header() {
+        let mut frame = ipv4_tcp_frame(b"body");
+        // More-fragments flag set, offset 0.
+        frame[14 + 6..14 + 8].copy_from_slice(&0x2000u16.to_be_bytes());
+
+        let packet = Packet::parse(&frame, PacketDirection::Outgoing, LinkLayer::Ethernet).unwrap();
+
+        assert_eq!(packet.protocol, IpProtocol::Tcp);
+        assert_eq!(packet.destination_port, Some(80));
+    }
+
+    #[test]
+    fn ipv6_extension_headers_are_walked_to_the_transport_header() {
+        // Hop-by-hop (8 bytes) then destination options (16 bytes) then TCP.
+        let payload = b"hello";
+        let ext_len = 8 + 16;
+        let mut packet = vec![0; 40 + ext_len + 20 + payload.len()];
+        packet[0] = 0x60;
+        packet[4..6].copy_from_slice(&((ext_len + 20 + payload.len()) as u16).to_be_bytes());
+        packet[6] = 0; // hop-by-hop
+        packet[7] = 64;
+        packet[40] = 60; // next: destination options
+        packet[41] = 0; // 8 bytes total
+        packet[48] = 6; // next: TCP
+        packet[49] = 1; // 16 bytes total
+        let tcp = &mut packet[40 + ext_len..];
+        tcp[0..2].copy_from_slice(&40000u16.to_be_bytes());
+        tcp[2..4].copy_from_slice(&443u16.to_be_bytes());
+        tcp[12] = 5 << 4;
+        tcp[20..].copy_from_slice(payload);
+
+        let parsed = Packet::parse(&packet, PacketDirection::Outgoing, LinkLayer::RawIp).unwrap();
+
+        assert_eq!(parsed.protocol, IpProtocol::Tcp);
+        assert_eq!(parsed.source_port, Some(40000));
+        assert_eq!(parsed.destination_port, Some(443));
+        assert_eq!(parsed.payload, payload);
+    }
+
+    #[test]
+    fn later_ipv6_fragments_claim_no_ports() {
+        let mut packet = vec![0; 40 + 8 + 20];
+        packet[0] = 0x60;
+        packet[4..6].copy_from_slice(&(8u16 + 20).to_be_bytes());
+        packet[6] = 44; // fragment header
+        packet[7] = 64;
+        packet[40] = 6; // next: TCP
+        // Fragment offset 8 (64 bytes in) => not the first fragment.
+        packet[42..44].copy_from_slice(&0x0040u16.to_be_bytes());
+
+        let parsed = Packet::parse(&packet, PacketDirection::Outgoing, LinkLayer::RawIp).unwrap();
+
+        assert_eq!(parsed.protocol, IpProtocol::Other(44));
+        assert_eq!(parsed.source_port, None);
     }
 
     fn ipv4_tcp_frame(payload: &[u8]) -> Vec<u8> {

@@ -34,6 +34,7 @@ impl CaptureRuntime {
         let mut capture = CaptureManager::new(capture_mode);
         refresh_capture(&mut capture)?;
         let storage = Storage::open(db_path)?;
+        storage.run_maintenance()?;
         let watchlist = Arc::new(WatchlistEngine::from_rules(storage.list_watchlist_rules()?));
         let mut tracker = Tracker::with_watchlist(show_hidden, watchlist);
         tracker.restore(storage.load_current_month()?);
@@ -70,6 +71,8 @@ impl CaptureRuntime {
             }
             self.last_flush = Instant::now();
         }
+
+        self.capture.log_dropped_packets(Instant::now());
 
         if self.last_prune.elapsed() >= REPORT_AND_PRUNE_INTERVAL {
             if let Err(err) = self.storage.generate_monthly_reports() {

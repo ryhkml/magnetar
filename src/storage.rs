@@ -3,7 +3,7 @@ use crate::format::format_bytes;
 use crate::packet::IpProtocol;
 use crate::tracker::{TrafficSnapshot, canonical_domain_group, ip_child_name, ip_group_name};
 use crate::watchlist::{
-    Label, Rule, RuleDirection, RuleTarget, WatchlistEngine, parse_protocol_storage,
+    Label, Rule, RuleDirection, RuleTarget, WatchlistEngine, label_rank, parse_protocol_storage,
     protocol_storage_key,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -19,6 +19,9 @@ const RETENTION_MONTHS: i64 = 13;
 pub struct Storage {
     conn: Connection,
     reports_dir: PathBuf,
+    /// The default per-user store, which holds browsing history and stays owner-only.
+    /// An explicit `--db` path is the daemon's group-shared store, governed by systemd.
+    private: bool,
 }
 
 impl Storage {
@@ -34,15 +37,13 @@ impl Storage {
             fs::create_dir_all(parent)
                 .map_err(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))?;
             if private {
-                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
-                    .map_err(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))?;
+                set_owner_only(parent, 0o700)?;
             }
         }
 
         let conn = Connection::open(&path)?;
         if private {
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-                .map_err(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))?;
+            set_owner_only(&path, 0o600)?;
         }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -54,11 +55,25 @@ impl Storage {
             .parent()
             .map(|parent| parent.join("reports"))
             .unwrap_or_else(|| PathBuf::from("reports"));
-        let storage = Self { conn, reports_dir };
+        let storage = Self {
+            conn,
+            reports_dir,
+            private,
+        };
         storage.migrate()?;
-        storage.generate_monthly_reports()?;
-        storage.prune()?;
         Ok(storage)
+    }
+
+    /// Report generation and retention pruning, for a caller that owns the database.
+    ///
+    /// These used to run inside `open`, which made every read-only `magnetar watchlist`
+    /// invocation write report files and DELETE retention-expired rows as a side effect.
+    /// It also meant whichever process opened the store first created `reports/` with its own
+    /// ownership and umask, so a `sudo magnetar watchlist … --db` before the daemon's first
+    /// start left a root-owned directory the daemon could never write to.
+    pub fn run_maintenance(&self) -> rusqlite::Result<()> {
+        self.generate_monthly_reports()?;
+        self.prune()
     }
 
     pub fn flush(&mut self, rows: &[TrafficSnapshot]) -> rusqlite::Result<()> {
@@ -114,19 +129,14 @@ impl Storage {
     }
 
     pub fn load_current_month(&self) -> rusqlite::Result<Vec<TrafficSnapshot>> {
-        let current_month =
-            self.conn
-                .query_row("SELECT strftime('%Y-%m', 'now', 'localtime')", [], |row| {
-                    row.get::<_, String>(0)
-                })?;
-        self.load_month(&current_month)
+        self.load_month(&self.current_month()?)
     }
 
     pub fn prune(&self) -> rusqlite::Result<()> {
         self.conn.execute(
             "DELETE FROM traffic_buckets
-            WHERE strftime('%Y-%m', bucket_start, 'unixepoch', 'localtime')
-                < strftime('%Y-%m', 'now', 'localtime', ?1)",
+            WHERE bucket_start
+                < strftime('%s', strftime('%Y-%m-01', 'now', 'localtime', ?1), 'utc')",
             params![format!("-{RETENTION_MONTHS} months")],
         )?;
         Ok(())
@@ -135,6 +145,9 @@ impl Storage {
     pub fn generate_monthly_reports(&self) -> rusqlite::Result<Vec<PathBuf>> {
         fs::create_dir_all(&self.reports_dir)
             .map_err(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))?;
+        if self.private {
+            set_owner_only(&self.reports_dir, 0o700)?;
+        }
 
         let months = self.completed_months()?;
         let mut generated = Vec::new();
@@ -147,27 +160,69 @@ impl Storage {
             let markdown = self.monthly_report_markdown(&month)?;
             fs::write(&path, markdown)
                 .map_err(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))?;
+            if self.private {
+                set_owner_only(&path, 0o600)?;
+            }
             generated.push(path);
         }
 
         Ok(generated)
     }
 
+    /// Months with at least one bucket, oldest first, excluding the month still in progress.
+    ///
+    /// A `SELECT DISTINCT strftime(...)` over the whole table is a full scan (2.5 s at 1.8 M
+    /// rows) and this runs on every open and every hour.
+    /// The candidate months are a short, bounded list, so walk them and probe each with an
+    /// indexed range instead.
     fn completed_months(&self) -> rusqlite::Result<Vec<String>> {
-        let current_month =
-            self.conn
-                .query_row("SELECT strftime('%Y-%m', 'now', 'localtime')", [], |row| {
-                    row.get::<_, String>(0)
-                })?;
-        let mut statement = self.conn.prepare(
-            "SELECT DISTINCT strftime('%Y-%m', bucket_start, 'unixepoch', 'localtime') AS month
+        let Some(first_month) = self.first_month()? else {
+            return Ok(Vec::new());
+        };
+        let current_month = self.current_month()?;
+        let mut probe = self.conn.prepare(
+            "SELECT 1
             FROM traffic_buckets
-            WHERE strftime('%Y-%m', bucket_start, 'unixepoch', 'localtime') < ?1
-            ORDER BY month",
+            WHERE bucket_start >= strftime('%s', ?1 || '-01', 'utc')
+              AND bucket_start < strftime('%s', ?1 || '-01', '+1 month', 'utc')
+            LIMIT 1",
         )?;
-        let rows = statement.query_map(params![current_month], |row| row.get::<_, String>(0))?;
 
-        rows.collect()
+        let mut months = Vec::new();
+        let mut month = first_month;
+        while month < current_month {
+            if probe.exists(params![month])? {
+                months.push(month.clone());
+            }
+            month = self.next_month(&month)?;
+        }
+
+        Ok(months)
+    }
+
+    fn current_month(&self) -> rusqlite::Result<String> {
+        self.conn
+            .query_row("SELECT strftime('%Y-%m', 'now', 'localtime')", [], |row| {
+                row.get(0)
+            })
+    }
+
+    /// Month of the oldest bucket, or `None` when the table is empty.
+    fn first_month(&self) -> rusqlite::Result<Option<String>> {
+        self.conn.query_row(
+            "SELECT strftime('%Y-%m', MIN(bucket_start), 'unixepoch', 'localtime')
+            FROM traffic_buckets",
+            [],
+            |row| row.get(0),
+        )
+    }
+
+    fn next_month(&self, month: &str) -> rusqlite::Result<String> {
+        self.conn.query_row(
+            "SELECT strftime('%Y-%m', ?1 || '-01', '+1 month')",
+            params![month],
+            |row| row.get(0),
+        )
     }
 
     fn monthly_report_markdown(&self, month: &str) -> rusqlite::Result<String> {
@@ -224,7 +279,8 @@ impl Storage {
                 MIN(first_seen),
                 MAX(last_seen)
             FROM traffic_buckets
-            WHERE strftime('%Y-%m', bucket_start, 'unixepoch', 'localtime') = ?1
+            WHERE bucket_start >= strftime('%s', ?1 || '-01', 'utc')
+              AND bucket_start < strftime('%s', ?1 || '-01', '+1 month', 'utc')
             GROUP BY endpoint_kind, endpoint, attribution_source, protocol",
         )?;
         let rows = statement.query_map(params![month], map_traffic_snapshot)?;
@@ -292,7 +348,8 @@ impl Storage {
                 SUM(upload_bytes)
             FROM traffic_buckets
             WHERE endpoint_kind IN ('domain', 'ip')
-              AND strftime('%Y-%m', bucket_start, 'unixepoch', 'localtime') = ?1
+              AND bucket_start >= strftime('%s', ?1 || '-01', 'utc')
+              AND bucket_start < strftime('%s', ?1 || '-01', '+1 month', 'utc')
             GROUP BY attribution_source
             ORDER BY SUM(download_bytes + upload_bytes) DESC, attribution_source",
         )?;
@@ -315,10 +372,11 @@ impl Storage {
                 SUM(download_bytes),
                 SUM(upload_bytes),
                 datetime(MAX(last_seen), 'unixepoch', 'localtime'),
-                GROUP_CONCAT(DISTINCT attribution_source)
+                GROUP_CONCAT(DISTINCT attribution_source ORDER BY attribution_source)
             FROM traffic_buckets
             WHERE endpoint_kind = ?1
-              AND strftime('%Y-%m', bucket_start, 'unixepoch', 'localtime') = ?2
+              AND bucket_start >= strftime('%s', ?2 || '-01', 'utc')
+              AND bucket_start < strftime('%s', ?2 || '-01', '+1 month', 'utc')
             GROUP BY endpoint
             ORDER BY SUM(download_bytes + upload_bytes) DESC, endpoint",
         )?;
@@ -349,7 +407,8 @@ impl Storage {
                 attribution_source
             FROM traffic_buckets
             WHERE endpoint_kind = ?1
-              AND strftime('%Y-%m', bucket_start, 'unixepoch', 'localtime') = ?2
+              AND bucket_start >= strftime('%s', ?2 || '-01', 'utc')
+              AND bucket_start < strftime('%s', ?2 || '-01', '+1 month', 'utc')
             GROUP BY endpoint, attribution_source
             ORDER BY SUM(download_bytes + upload_bytes) DESC, endpoint, attribution_source",
         )?;
@@ -945,14 +1004,6 @@ fn add_watchlist_report_row(
     existing.upload_bytes += upload_bytes;
 }
 
-fn label_rank(label: Label) -> u8 {
-    match label {
-        Label::Watched => 0,
-        Label::Trusted => 1,
-        Label::Ignored => 2,
-    }
-}
-
 fn push_usage_notes(markdown: &mut String, domains: &[ReportRow], ips: &[ReportRow]) {
     let domain_groups = grouped_report_rows(domains, "domain");
     if let Some(top_domain) = domain_groups.first() {
@@ -1123,16 +1174,29 @@ fn map_traffic_snapshot(row: &Row<'_>) -> rusqlite::Result<TrafficSnapshot> {
         endpoint,
         download_delta,
         upload_delta,
-        first_seen: UNIX_EPOCH + Duration::from_secs(first_seen.max(0) as u64),
-        last_seen: UNIX_EPOCH + Duration::from_secs(last_seen.max(0) as u64),
+        first_seen: system_time_from_epoch(first_seen),
+        last_seen: system_time_from_epoch(last_seen),
     })
+}
+
+/// Stored epoch second as a `SystemTime`, clamped rather than added blindly: `UNIX_EPOCH + d`
+/// panics on overflow, and these values come off disk.
+fn system_time_from_epoch(seconds: i64) -> SystemTime {
+    UNIX_EPOCH
+        .checked_add(Duration::from_secs(seconds.max(0) as u64))
+        .unwrap_or(UNIX_EPOCH)
 }
 
 fn non_negative_bytes(value: i64) -> u64 {
     u64::try_from(value).unwrap_or(0)
 }
 
-pub fn default_db_path() -> rusqlite::Result<PathBuf> {
+pub fn set_owner_only(path: &std::path::Path, mode: u32) -> rusqlite::Result<()> {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .map_err(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))
+}
+
+fn default_db_path() -> rusqlite::Result<PathBuf> {
     if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
         return Ok(PathBuf::from(data_home)
             .join("magnetar")
@@ -1243,6 +1307,7 @@ mod tests {
     fn flush_upserts_bucket_rows() {
         let mut storage = Storage {
             conn: Connection::open_in_memory().unwrap(),
+            private: false,
             reports_dir: temp_reports_dir("flush"),
         };
         storage.migrate().unwrap();
@@ -1279,6 +1344,7 @@ mod tests {
     fn load_since_restores_aggregated_rows() {
         let mut storage = Storage {
             conn: Connection::open_in_memory().unwrap(),
+            private: false,
             reports_dir: temp_reports_dir("load"),
         };
         storage.migrate().unwrap();
@@ -1310,6 +1376,7 @@ mod tests {
     fn monthly_report_is_generated_for_completed_month() {
         let storage = Storage {
             conn: Connection::open_in_memory().unwrap(),
+            private: false,
             reports_dir: temp_reports_dir("report"),
         };
         storage.migrate().unwrap();
@@ -1337,6 +1404,37 @@ mod tests {
         assert!(report.contains("example.com"));
         assert!(report.contains("125.0 KB"));
         assert!(report.contains("250.0 KB"));
+    }
+
+    #[test]
+    fn completed_months_skips_empty_months_and_the_current_month() {
+        let storage = Storage {
+            conn: Connection::open_in_memory().unwrap(),
+            private: false,
+            reports_dir: temp_reports_dir("completed-months"),
+        };
+        storage.migrate().unwrap();
+        assert!(storage.completed_months().unwrap().is_empty());
+
+        // 2024-01 and 2024-03 carry traffic, 2024-02 does not, so the month walk has to skip
+        // a gap and cross year boundaries on its way to the current month.
+        // Timestamps sit mid-month so no timezone shifts them into a neighbouring month.
+        let now = epoch_seconds(SystemTime::now());
+        for bucket_start in [1_705_320_000i64, 1_710_504_000, now] {
+            storage
+                .conn
+                .execute(
+                    "INSERT INTO traffic_buckets (
+                        bucket_start, endpoint_kind, endpoint, attribution_source, protocol,
+                        download_bytes, upload_bytes, first_seen, last_seen
+                    ) VALUES (?1, 'domain', 'example.com', 'tls_sni', 'tcp', 1, 1, ?1, ?1)",
+                    params![bucket_start],
+                )
+                .unwrap();
+        }
+
+        // The in-progress month owns the `now` row and must stay out of the list.
+        assert_eq!(storage.completed_months().unwrap(), ["2024-01", "2024-03"]);
     }
 
     #[test]
@@ -1372,6 +1470,7 @@ mod tests {
     fn monthly_summary_splits_totals_when_ip_fallback_present() {
         let storage = Storage {
             conn: Connection::open_in_memory().unwrap(),
+            private: false,
             reports_dir: temp_reports_dir("summary-split"),
         };
         storage.migrate().unwrap();
@@ -1403,6 +1502,7 @@ mod tests {
     fn monthly_report_scope_excludes_dns_rows() {
         let storage = Storage {
             conn: Connection::open_in_memory().unwrap(),
+            private: false,
             reports_dir: temp_reports_dir("report-scope"),
         };
         storage.migrate().unwrap();
@@ -1431,6 +1531,7 @@ mod tests {
     fn monthly_report_includes_watchlist_summary_without_changing_totals() {
         let storage = Storage {
             conn: Connection::open_in_memory().unwrap(),
+            private: false,
             reports_dir: temp_reports_dir("watchlist-report"),
         };
         storage.migrate().unwrap();
@@ -1468,6 +1569,7 @@ mod tests {
     fn set_watchlist_rule_inserts_and_updates_existing_rule() {
         let storage = Storage {
             conn: Connection::open_in_memory().unwrap(),
+            private: false,
             reports_dir: temp_reports_dir("watchlist-set"),
         };
         storage.migrate().unwrap();
@@ -1490,6 +1592,7 @@ mod tests {
     fn set_watchlist_rule_keeps_protocol_specific_rules_separate() {
         let storage = Storage {
             conn: Connection::open_in_memory().unwrap(),
+            private: false,
             reports_dir: temp_reports_dir("watchlist-set-protocol"),
         };
         storage.migrate().unwrap();
@@ -1510,6 +1613,7 @@ mod tests {
     fn set_watchlist_rule_keeps_direction_specific_rules_separate() {
         let storage = Storage {
             conn: Connection::open_in_memory().unwrap(),
+            private: false,
             reports_dir: temp_reports_dir("watchlist-set-direction"),
         };
         storage.migrate().unwrap();

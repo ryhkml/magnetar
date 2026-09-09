@@ -3,7 +3,7 @@ use crate::capture::CaptureStatus;
 use crate::packet::{IpProtocol, Packet, TrafficDirection};
 use crate::storage::Storage;
 use crate::watchlist::{
-    Label, MatchedLabel, RuleDirection, WatchlistEngine, WatchlistRuleSnapshot,
+    Label, MatchedLabel, RuleDirection, WatchlistEngine, WatchlistRuleSnapshot, resolve_candidates,
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
@@ -16,8 +16,10 @@ const RATE_WINDOW: Duration = Duration::from_secs(5);
 const RATE_BUCKET_COUNT: usize = 5;
 const MAX_METADATA_EVENTS: usize = 64;
 const MAX_PREVIEW_PATH_CHARS: usize = 80;
+const MAX_PREVIEW_NAME_CHARS: usize = 253;
 const MAX_COUNTERS: usize = 50_000;
 const MAX_RATE_COUNTERS: usize = 50_000;
+const COUNTER_EVICTION_BATCH: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortMode {
@@ -171,22 +173,14 @@ impl RateCounter {
         }
     }
 
-    fn merge_from(&mut self, other: RateCounter) {
-        for bucket in other.buckets {
-            if bucket.slot == u64::MAX {
-                continue;
-            }
-            let target = &mut self.buckets[bucket.slot as usize % RATE_BUCKET_COUNT];
-            if target.slot != bucket.slot {
-                *target = RateBucket {
-                    slot: bucket.slot,
-                    download_bytes: 0,
-                    upload_bytes: 0,
-                };
-            }
-            target.download_bytes += bucket.download_bytes;
-            target.upload_bytes += bucket.upload_bytes;
-        }
+    /// Newest bucket slot this counter holds; `0` when it has never recorded anything.
+    fn newest_slot(&self) -> u64 {
+        self.buckets
+            .iter()
+            .filter(|bucket| bucket.slot != u64::MAX)
+            .map(|bucket| bucket.slot)
+            .max()
+            .unwrap_or(0)
     }
 
     fn rate(&self, current_slot: u64) -> (f64, f64) {
@@ -303,17 +297,16 @@ impl Tracker {
         self.record_packet_at(packet, now, SystemTime::now());
     }
 
+    // Attribution only ever applies forward, never retroactively.
+    // A raw-IP endpoint is named `remote_ip:port`, so every TCP connection to the same
+    // address shares one counter; moving that counter when one connection learns its SNI
+    // would relabel bytes that other connections to the same address contributed, and a
+    // single CDN address serves many names.
+    // The cost of not moving them is that the pre-attribution bytes of a connection stay on
+    // the IP row, which the monthly report already separates from attributed totals.
     pub fn record_packet_at(&mut self, packet: &Packet<'_>, now: Instant, wall_time: SystemTime) {
-        let previous = packet
-            .connection_key()
-            .and_then(|key| self.attributor.previous_endpoint_for(&key));
         let endpoint = self.attributor.attribute(packet, now);
         self.prepare_counter_slot(&endpoint);
-        if let Some(previous) = previous
-            && previous != endpoint
-        {
-            self.migrate_endpoint(&previous, &endpoint);
-        }
 
         let watchlist = &self.watchlist;
         let counter = self
@@ -330,53 +323,6 @@ impl Tracker {
         self.record_rate(&endpoint, packet.direction, packet.byte_len, now);
         self.cap_rate_counters();
         self.record_metadata(packet, &endpoint, wall_time);
-    }
-
-    fn migrate_endpoint(&mut self, from: &Endpoint, to: &Endpoint) {
-        let Some(from_counter) = self.counters.remove(from) else {
-            return;
-        };
-
-        let watchlist = &self.watchlist;
-        let to_counter = self.counters.entry(to.clone()).or_insert_with(|| {
-            new_counter(
-                watchlist,
-                to,
-                from_counter.first_seen,
-                from_counter.last_seen,
-            )
-        });
-
-        to_counter.download_total += from_counter.download_total;
-        to_counter.upload_total += from_counter.upload_total;
-        to_counter.flushed_download += from_counter.flushed_download;
-        to_counter.flushed_upload += from_counter.flushed_upload;
-        to_counter.first_seen = to_counter.first_seen.min(from_counter.first_seen);
-        to_counter.last_seen = to_counter.last_seen.max(from_counter.last_seen);
-        if to_counter.watchlist_label.is_none() {
-            to_counter.watchlist_label = from_counter.watchlist_label;
-        }
-        if to_counter.watchlist_label_in.is_none() {
-            to_counter.watchlist_label_in = from_counter.watchlist_label_in;
-        }
-        if to_counter.watchlist_label_out.is_none() {
-            to_counter.watchlist_label_out = from_counter.watchlist_label_out;
-        }
-
-        if let Some(rate_counter) = self.rate_counters.remove(from) {
-            self.rate_counters
-                .entry(to.clone())
-                .or_default()
-                .merge_from(rate_counter);
-        }
-
-        for event in &mut self.metadata_events {
-            if event.endpoint == *from {
-                event.endpoint = to.clone();
-                event.group_name = group_key(to).display_name;
-                event.display_name = endpoint_display_name(to);
-            }
-        }
     }
 
     pub fn restore(&mut self, snapshots: Vec<TrafficSnapshot>) {
@@ -399,6 +345,11 @@ impl Tracker {
             counter.first_seen = counter.first_seen.min(snapshot.first_seen);
             counter.last_seen = counter.last_seen.max(snapshot.last_seen);
         }
+
+        // Restored rows are all flushed by definition, so trimming here is lossless. Without
+        // it a month with more than MAX_COUNTERS endpoints starts over the cap and stays
+        // there, because eviction only runs when a *new* endpoint arrives.
+        while self.counters.len() > MAX_COUNTERS && self.evict_flushed_counters() > 0 {}
     }
 
     pub fn rows(&mut self, now: Instant) -> Vec<TrafficRow> {
@@ -513,8 +464,11 @@ impl Tracker {
                 engine.match_endpoint_direction(endpoint, TrafficDirection::Download);
             counter.watchlist_label_out =
                 engine.match_endpoint_direction(endpoint, TrafficDirection::Upload);
-            counter.watchlist_label =
-                resolve_watchlist_labels(counter.watchlist_label_in, counter.watchlist_label_out);
+            counter.watchlist_label = resolve_candidates(
+                [counter.watchlist_label_in, counter.watchlist_label_out]
+                    .into_iter()
+                    .flatten(),
+            );
         }
         self.watchlist = watchlist;
     }
@@ -563,37 +517,57 @@ impl Tracker {
             return;
         }
 
-        if !self.evict_oldest_flushed_counter() {
+        if self.evict_flushed_counters() == 0 {
             eprintln!(
                 "warn: endpoint counter cap reached; preserving unflushed counters to avoid data loss"
             );
         }
     }
 
-    fn evict_oldest_flushed_counter(&mut self) -> bool {
-        let Some(endpoint) = self
+    /// Evict the oldest flushed counters, in one batch.
+    ///
+    /// Finding a single victim costs a full scan of the map, so evicting one per new endpoint
+    /// made endpoint churn at the cap O(n) per packet.
+    /// Freeing a slice of the cap at once amortises that scan over the whole batch.
+    fn evict_flushed_counters(&mut self) -> usize {
+        let mut victims: Vec<(Endpoint, u64)> = self
             .counters
             .iter()
             .filter(|(_, counter)| counter_is_flushed(counter))
-            .min_by_key(|(_, counter)| epoch_seconds(counter.last_seen))
-            .map(|(endpoint, _)| endpoint.clone())
-        else {
-            return false;
-        };
+            .map(|(endpoint, counter)| (endpoint.clone(), epoch_seconds(counter.last_seen)))
+            .collect();
+        if victims.is_empty() {
+            return 0;
+        }
+        let target = COUNTER_EVICTION_BATCH.min(victims.len());
+        victims.sort_unstable_by_key(|(_, last_seen)| *last_seen);
+        victims.truncate(target);
 
-        self.counters.remove(&endpoint);
-        self.rate_counters.remove(&endpoint);
-        self.attributor.forget_connections_for_endpoint(&endpoint);
-        true
+        for (endpoint, _) in &victims {
+            self.counters.remove(endpoint);
+            self.rate_counters.remove(endpoint);
+            self.attributor.forget_connections_for_endpoint(endpoint);
+        }
+        victims.len()
     }
 
+    /// Drop the stalest rate counters when over the cap.
+    ///
+    /// The old cap removed whatever the hash order produced first, which could zero the
+    /// displayed rate of an endpoint that was actively transferring.
     fn cap_rate_counters(&mut self) {
         if self.rate_counters.len() <= MAX_RATE_COUNTERS {
             return;
         }
+
         let excess = self.rate_counters.len() - MAX_RATE_COUNTERS;
-        let victims: Vec<Endpoint> = self.rate_counters.keys().take(excess).cloned().collect();
-        for endpoint in victims {
+        let mut victims: Vec<(Endpoint, u64)> = self
+            .rate_counters
+            .iter()
+            .map(|(endpoint, counter)| (endpoint.clone(), counter.newest_slot()))
+            .collect();
+        victims.sort_unstable_by_key(|(_, slot)| *slot);
+        for (endpoint, _) in victims.into_iter().take(excess) {
             self.rate_counters.remove(&endpoint);
         }
     }
@@ -620,8 +594,10 @@ impl Tracker {
                 // allocation is skipped on the hot path.
                 if self
                     .metadata_events
-                    .back()
-                    .is_some_and(|last| last.seen_at == seen_at && last.endpoint == *endpoint)
+                    .iter()
+                    .rev()
+                    .take_while(|event| event.seen_at == seen_at)
+                    .any(|event| event.endpoint == *endpoint)
                 {
                     return;
                 }
@@ -665,38 +641,14 @@ fn new_counter(
         flushed_upload: 0,
         first_seen,
         last_seen,
-        watchlist_label: resolve_watchlist_labels(watchlist_label_in, watchlist_label_out),
+        watchlist_label: resolve_candidates(
+            [watchlist_label_in, watchlist_label_out]
+                .into_iter()
+                .flatten(),
+        ),
         watchlist_label_in,
         watchlist_label_out,
     }
-}
-
-fn resolve_watchlist_labels(
-    in_label: Option<MatchedLabel>,
-    out_label: Option<MatchedLabel>,
-) -> Option<MatchedLabel> {
-    let labels = [in_label, out_label]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    let max_score = labels.iter().map(|label| label.specificity).max()?;
-    let tied = labels
-        .into_iter()
-        .filter(|label| label.specificity == max_score)
-        .collect::<Vec<_>>();
-    let has_non_ignored = tied.iter().any(|label| label.label != Label::Ignored);
-    let pool = if has_non_ignored {
-        tied.into_iter()
-            .filter(|label| label.label != Label::Ignored)
-            .collect::<Vec<_>>()
-    } else {
-        tied
-    };
-    pool.into_iter().min_by_key(|label| match label.label {
-        Label::Watched => 0u8,
-        Label::Trusted => 1,
-        Label::Ignored => 2,
-    })
 }
 
 pub fn rows_from_endpoint_snapshots(
@@ -910,7 +862,8 @@ fn interesting_metadata_line(packet: &Packet<'_>, endpoint: &Endpoint) -> Option
     if endpoint.source == AttributionSource::DnsTraffic {
         if let Some(name) = crate::dns::parse_query_name(packet.payload) {
             return Some(format!(
-                "{direction} DNS query name={name} bytes={}",
+                "{direction} DNS query name={} bytes={}",
+                sanitize_preview_name(&name),
                 packet.byte_len
             ));
         }
@@ -922,7 +875,8 @@ fn interesting_metadata_line(packet: &Packet<'_>, endpoint: &Endpoint) -> Option
                 .map(|(_, name)| name.as_str())
                 .unwrap_or("unknown");
             return Some(format!(
-                "{direction} DNS response name={name} answers={} bytes={}",
+                "{direction} DNS response name={} answers={} bytes={}",
+                sanitize_preview_name(name),
                 answers.len(),
                 packet.byte_len
             ));
@@ -930,6 +884,22 @@ fn interesting_metadata_line(packet: &Packet<'_>, endpoint: &Endpoint) -> Option
     }
 
     None
+}
+
+/// DNS labels are arbitrary bytes that only have to be valid UTF-8 to reach here, while every
+/// other name in the preview has been through `normalize_hostname`.
+/// Keep them to the same character set so one unusual query cannot reshape the popup.
+fn sanitize_preview_name(name: &str) -> String {
+    name.chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+                ch
+            } else {
+                '?'
+            }
+        })
+        .take(MAX_PREVIEW_NAME_CHARS)
+        .collect()
 }
 
 fn generic_metadata_line(packet: &Packet<'_>) -> String {
@@ -955,7 +925,7 @@ fn parse_http_request(payload: &[u8]) -> Option<(&'static str, String)> {
     .into_iter()
     .find_map(|(method, prefix)| payload.starts_with(prefix).then_some(method))?;
 
-    let request = std::str::from_utf8(payload).ok()?;
+    let request = std::str::from_utf8(crate::attribution::http_header_block(payload)).ok()?;
     let path = request
         .lines()
         .next()?
@@ -1042,7 +1012,14 @@ pub(crate) fn ip_child_name(name: &str) -> String {
         .unwrap_or_else(|| name.to_string())
 }
 
-fn parse_ip_endpoint(name: &str) -> Option<IpEndpoint> {
+/// Split an IP endpoint name into address and optional port.
+///
+/// Endpoint names are produced by `SocketAddr`/`IpAddr` formatting, so both `1.2.3.4:443` and
+/// `[2001:db8::1]:443` round-trip; the trailing `rsplit_once` only catches names that were
+/// never formatted that way.
+/// This is the one place that walk lives — the watchlist matcher and the watchlist CLI used
+/// to carry their own near-identical copies.
+pub fn parse_ip_endpoint(name: &str) -> Option<IpEndpoint> {
     if let Ok(addr) = name.parse::<SocketAddr>() {
         return Some(IpEndpoint {
             addr: addr.ip(),
@@ -1061,13 +1038,12 @@ fn parse_ip_endpoint(name: &str) -> Option<IpEndpoint> {
     })
 }
 
-struct IpEndpoint {
-    addr: IpAddr,
-    port: Option<u16>,
+pub struct IpEndpoint {
+    pub addr: IpAddr,
+    pub port: Option<u16>,
 }
 
 fn group_summary(group: &GroupKey, children: &[TrafficRow]) -> TrafficRow {
-    let mut first_seen = SystemTime::now();
     let mut last_seen = SystemTime::UNIX_EPOCH;
     let mut download_total = 0;
     let mut upload_total = 0;
@@ -1082,7 +1058,6 @@ fn group_summary(group: &GroupKey, children: &[TrafficRow]) -> TrafficRow {
         upload_total += child.upload_total;
         download_rate += child.download_rate;
         upload_rate += child.upload_rate;
-        first_seen = first_seen.min(child.last_seen);
         last_seen = last_seen.max(child.last_seen);
         if watchlist_label != child.watchlist_label {
             watchlist_label = None;
@@ -1109,11 +1084,7 @@ fn group_summary(group: &GroupKey, children: &[TrafficRow]) -> TrafficRow {
         upload_total,
         download_rate,
         upload_rate,
-        last_seen: if last_seen == SystemTime::UNIX_EPOCH {
-            first_seen
-        } else {
-            last_seen
-        },
+        last_seen,
         watchlist_label,
         watchlist_label_in,
         watchlist_label_out,
@@ -1376,42 +1347,6 @@ mod tests {
     }
 
     #[test]
-    fn migrated_counter_reuses_source_watchlist_label_when_destination_has_none() {
-        let from = Endpoint {
-            kind: EndpointKind::Ip,
-            name: "93.184.216.34:443".to_string(),
-            source: AttributionSource::RawIp,
-            protocol: IpProtocol::Tcp,
-        };
-        let to = Endpoint {
-            kind: EndpointKind::Domain,
-            name: "example.com".to_string(),
-            source: AttributionSource::TlsSni,
-            protocol: IpProtocol::Tcp,
-        };
-        let engine = WatchlistEngine::from_rules([watchlist_rule(
-            9,
-            RuleTarget::ExactIp("93.184.216.34".parse().unwrap()),
-            Label::Watched,
-        )]);
-        let mut tracker = Tracker::with_watchlist(true, Arc::new(engine));
-
-        tracker.restore(vec![TrafficSnapshot {
-            endpoint: from.clone(),
-            download_delta: 100,
-            upload_delta: 20,
-            first_seen: UNIX_EPOCH + Duration::from_secs(60),
-            last_seen: UNIX_EPOCH + Duration::from_secs(120),
-        }]);
-        tracker.migrate_endpoint(&from, &to);
-
-        let rows = tracker.rows(Instant::now());
-        let child = rows.iter().find(|row| !row.is_group).unwrap();
-        assert_eq!(child.endpoint, to);
-        assert_eq!(child.watchlist_label.unwrap().label, Label::Watched);
-    }
-
-    #[test]
     fn live_snapshot_deserializes_without_watchlist_label_field() {
         let json = r#"{
             "capture_status": "NoInterface",
@@ -1652,15 +1587,75 @@ mod tests {
     }
 
     #[test]
-    fn migrates_existing_connection_counter_when_domain_becomes_known() {
+    fn restore_trims_down_to_the_counter_cap() {
         let mut tracker = Tracker::new(true);
+        let snapshots = (0..MAX_COUNTERS + 200)
+            .map(|i| TrafficSnapshot {
+                endpoint: Endpoint {
+                    kind: EndpointKind::Domain,
+                    name: format!("host{i}.example.com"),
+                    source: AttributionSource::TlsSni,
+                    protocol: IpProtocol::Tcp,
+                },
+                download_delta: 1,
+                upload_delta: 0,
+                first_seen: UNIX_EPOCH + Duration::from_secs(i as u64),
+                last_seen: UNIX_EPOCH + Duration::from_secs(i as u64),
+            })
+            .collect::<Vec<_>>();
+
+        tracker.restore(snapshots);
+
+        assert!(
+            tracker.counters.len() <= MAX_COUNTERS,
+            "restore left {} counters over the {MAX_COUNTERS} cap",
+            tracker.counters.len()
+        );
+        // Restored rows are already flushed, so trimming must not create a pending delta.
+        assert!(tracker.snapshots().is_empty());
+    }
+
+    #[test]
+    fn rate_counter_cap_keeps_the_freshest_entries() {
+        let mut tracker = Tracker::new(true);
+        for i in 0..MAX_RATE_COUNTERS + 10 {
+            let endpoint = Endpoint {
+                kind: EndpointKind::Domain,
+                name: format!("host{i}.example.com"),
+                source: AttributionSource::TlsSni,
+                protocol: IpProtocol::Tcp,
+            };
+            // Older entries get older slots; the newest 10 are the busiest.
+            tracker.rate_counters.entry(endpoint).or_default().record(
+                i as u64,
+                TrafficDirection::Download,
+                1,
+            );
+        }
+        tracker.cap_rate_counters();
+
+        assert_eq!(tracker.rate_counters.len(), MAX_RATE_COUNTERS);
+        let newest = format!("host{}.example.com", MAX_RATE_COUNTERS + 9);
+        assert!(
+            tracker
+                .rate_counters
+                .keys()
+                .any(|endpoint| endpoint.name == newest),
+            "the most recently active endpoint must survive the cap"
+        );
+    }
+
+    #[test]
+    fn attribution_applies_forward_without_relabelling_earlier_bytes() {
+        let mut tracker = Tracker::new(true);
+        // Same connection: unidentifiable bytes first, then a readable Host header.
         let first = packet(
             TrafficDirection::Upload,
             [192, 168, 1, 10],
             49152,
             [93, 184, 216, 34],
             80,
-            b"",
+            b"\x00\x01\x02\x03",
         );
         let second = packet(
             TrafficDirection::Upload,
@@ -1675,10 +1670,16 @@ mod tests {
         tracker.record_packet(&second, Instant::now() + Duration::from_secs(1));
 
         let rows = tracker.rows(Instant::now() + Duration::from_secs(2));
+        let uploaded = |name: &str| {
+            rows.iter()
+                .find(|row| !row.is_group && row.display_name == name)
+                .map(|row| row.upload_total)
+        };
 
-        assert!(rows.iter().any(|row| row.display_name == "example.com"));
-        assert!(!rows.iter().any(|row| row.endpoint.kind == EndpointKind::Ip));
-        assert_eq!(rows[0].upload_total, second.payload.len() as u64);
+        // The bytes seen before the host was readable stay on the IP row. Moving them would
+        // mean relabelling traffic from every other connection sharing that `ip:port`.
+        assert_eq!(uploaded(":80"), Some(first.payload.len() as u64));
+        assert_eq!(uploaded("example.com"), Some(second.payload.len() as u64));
     }
 
     #[test]

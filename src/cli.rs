@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Default)]
@@ -38,31 +39,35 @@ pub enum Command {
 }
 
 impl Cli {
+    /// Parse `argv`.
+    ///
+    /// Read as `OsString`: `env::args()` panics on an argument that is not valid UTF-8, and
+    /// `--db` takes a path, which on Linux is an arbitrary byte string. Only the path keeps
+    /// its raw bytes; everything else has to be UTF-8 to mean anything and is rejected with a
+    /// message rather than a panic.
     pub fn parse() -> Result<Self, CliExit> {
         let mut cli = Self::default();
-        let mut args = env::args().skip(1).peekable();
+        let mut args = env::args_os().skip(1).peekable();
 
         while let Some(arg) = args.next() {
-            match arg.as_str() {
-                "--interface" | "-i" => {
-                    cli.interface = Some(
-                        args.next()
-                            .ok_or_else(|| "--interface requires a value".to_string())?,
-                    );
+            match arg.to_str() {
+                Some("--interface") | Some("-i") => {
+                    cli.interface = Some(next_text(&mut args, "--interface")?);
                 }
-                "--db" => {
+                Some("--db") => {
                     cli.db_path = Some(PathBuf::from(
                         args.next()
                             .ok_or_else(|| "--db requires a value".to_string())?,
                     ));
                 }
-                "--help" | "-h" => return Err(CliExit::Help(Self::help())),
-                "watchlist" => {
+                Some("--help") | Some("-h") => return Err(CliExit::Help(Self::help())),
+                Some("watchlist") => {
                     cli.command = Some(parse_watchlist(&mut args)?);
                 }
-                other => {
+                _ => {
                     return Err(CliExit::Error(format!(
-                        "unknown argument: {other}\n\n{}",
+                        "unknown argument: {}\n\n{}",
+                        arg.to_string_lossy(),
                         Self::help()
                     )));
                 }
@@ -91,35 +96,39 @@ impl Cli {
     }
 }
 
-fn parse_watchlist<I: Iterator<Item = String>>(
+/// Take the next argument as text, rejecting bytes that are not valid UTF-8.
+fn next_text<I: Iterator<Item = OsString>>(
+    args: &mut std::iter::Peekable<I>,
+    flag: &str,
+) -> Result<String, String> {
+    let value = args
+        .next()
+        .ok_or_else(|| format!("{flag} requires a value"))?;
+    value.into_string().map_err(|value| {
+        format!(
+            "{flag} value is not valid UTF-8: {}",
+            value.to_string_lossy()
+        )
+    })
+}
+
+fn parse_watchlist<I: Iterator<Item = OsString>>(
     args: &mut std::iter::Peekable<I>,
 ) -> Result<Command, String> {
-    let sub = args
-        .next()
-        .ok_or_else(|| "watchlist requires a subcommand: add, list, or rm".to_string())?;
+    let sub = next_text(args, "watchlist")?;
     match sub.as_str() {
         "add" => {
-            let target = args
-                .next()
-                .ok_or_else(|| "watchlist add requires <target>".to_string())?;
-            let label = args
-                .next()
-                .ok_or_else(|| "watchlist add requires <label>".to_string())?;
+            let target = next_text(args, "watchlist add <target>")?;
+            let label = next_text(args, "watchlist add <label>")?;
             let mut protocol = None;
             let mut direction = None;
             while let Some(arg) = args.next() {
-                match arg.as_str() {
+                match arg.to_string_lossy().as_ref() {
                     "--protocol" => {
-                        protocol = Some(
-                            args.next()
-                                .ok_or_else(|| "--protocol requires a value".to_string())?,
-                        );
+                        protocol = Some(next_text(args, "--protocol")?);
                     }
                     "--direction" => {
-                        direction = Some(
-                            args.next()
-                                .ok_or_else(|| "--direction requires a value".to_string())?,
-                        );
+                        direction = Some(next_text(args, "--direction")?);
                     }
                     other => {
                         return Err(format!("unexpected argument to watchlist add: {other}"));
@@ -136,12 +145,9 @@ fn parse_watchlist<I: Iterator<Item = String>>(
         "list" => {
             let mut label = None;
             while let Some(arg) = args.next() {
-                match arg.as_str() {
+                match arg.to_string_lossy().as_ref() {
                     "--label" => {
-                        label = Some(
-                            args.next()
-                                .ok_or_else(|| "--label requires a value".to_string())?,
-                        );
+                        label = Some(next_text(args, "--label")?);
                     }
                     other => {
                         return Err(format!("unexpected argument to watchlist list: {other}"));
@@ -151,9 +157,7 @@ fn parse_watchlist<I: Iterator<Item = String>>(
             Ok(Command::WatchlistList { label })
         }
         "rm" => {
-            let id_str = args
-                .next()
-                .ok_or_else(|| "watchlist rm requires an id".to_string())?;
+            let id_str = next_text(args, "watchlist rm <id>")?;
             let id: u32 = id_str
                 .parse()
                 .map_err(|err| format!("invalid id '{id_str}': {err}"))?;
@@ -161,7 +165,10 @@ fn parse_watchlist<I: Iterator<Item = String>>(
                 return Err("invalid id 0".to_string());
             }
             if let Some(extra) = args.next() {
-                return Err(format!("unexpected argument to watchlist rm: {extra}"));
+                return Err(format!(
+                    "unexpected argument to watchlist rm: {}",
+                    extra.to_string_lossy()
+                ));
             }
             Ok(Command::WatchlistRm { id })
         }
@@ -174,7 +181,7 @@ mod tests {
     use super::*;
 
     fn parse(args: &[&str]) -> Result<Command, String> {
-        let mut iter = args.iter().map(|s| s.to_string()).peekable();
+        let mut iter = args.iter().map(OsString::from).peekable();
         parse_watchlist(&mut iter)
     }
 
@@ -240,6 +247,22 @@ mod tests {
             Command::WatchlistAdd { direction, .. } => assert!(direction.is_none()),
             _ => panic!("unexpected command"),
         }
+    }
+
+    #[test]
+    fn non_utf8_argument_is_rejected_without_panicking() {
+        use std::os::unix::ffi::OsStringExt;
+        let mut iter = [
+            OsString::from("add"),
+            OsString::from_vec(vec![0xff, 0xfe]),
+            OsString::from("watched"),
+        ]
+        .into_iter()
+        .peekable();
+
+        let err = parse_watchlist(&mut iter).unwrap_err();
+
+        assert!(err.contains("not valid UTF-8"), "got: {err}");
     }
 
     #[test]

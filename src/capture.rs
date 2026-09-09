@@ -6,10 +6,16 @@ use std::io;
 use std::mem;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::time::{Duration, Instant};
 
 const ETH_P_ALL: u16 = 0x0003;
-const DEFAULT_BUFFER_SIZE: usize = 65_536;
+// One byte over the largest frame the kernel can hand us: a 65,535-byte IP packet plus an
+// Ethernet header (14, or 22 with two VLAN tags).
+// `recvfrom` truncates silently, and a truncated packet fails the `packet.len() < total_len`
+// check in the parser, so an undersized buffer drops those frames instead of counting them.
+const DEFAULT_BUFFER_SIZE: usize = 65_536 + 64;
 const ARPHRD_ETHER: u16 = 1;
+const DROP_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 pub struct Capture {
     fd: OwnedFd,
@@ -22,6 +28,8 @@ pub struct CaptureManager {
     capture: Option<Capture>,
     active_interface: Option<String>,
     needs_reopen: bool,
+    dropped_packets: u32,
+    last_drop_log: Option<Instant>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,6 +122,26 @@ impl Capture {
     pub fn raw_fd(&self) -> std::os::fd::RawFd {
         self.fd.as_raw_fd()
     }
+
+    /// Packets the kernel dropped since the last call, because the receive queue was full.
+    ///
+    /// Without this a stall in the event loop just makes the numbers quietly low, and "low
+    /// because there was little traffic" is indistinguishable from "low because we missed it".
+    /// `PACKET_STATISTICS` resets the counters on read, so each call reports one interval.
+    fn take_drops(&self) -> u32 {
+        let mut stats: libc::tpacket_stats = unsafe { mem::zeroed() };
+        let mut len = mem::size_of::<libc::tpacket_stats>() as libc::socklen_t;
+        let ret = unsafe {
+            libc::getsockopt(
+                self.fd.as_raw_fd(),
+                libc::SOL_PACKET,
+                libc::PACKET_STATISTICS,
+                (&raw mut stats).cast(),
+                &mut len,
+            )
+        };
+        if ret < 0 { 0 } else { stats.tp_drops }
+    }
 }
 
 fn packet_direction(packet_type: u8) -> Option<PacketDirection> {
@@ -143,6 +171,8 @@ impl CaptureManager {
             capture: None,
             active_interface: None,
             needs_reopen: false,
+            dropped_packets: 0,
+            last_drop_log: None,
         }
     }
 
@@ -211,6 +241,30 @@ impl CaptureManager {
 
     pub fn raw_fd(&self) -> Option<std::os::fd::RawFd> {
         self.capture.as_ref().map(Capture::raw_fd)
+    }
+
+    /// Log kernel drops, at most once per `DROP_LOG_INTERVAL`, so a busy loop that starves
+    /// the capture socket leaves a trace instead of silently undercounting.
+    pub fn log_dropped_packets(&mut self, now: Instant) {
+        let Some(capture) = self.capture.as_ref() else {
+            return;
+        };
+        self.dropped_packets = self.dropped_packets.saturating_add(capture.take_drops());
+        if self.dropped_packets == 0 {
+            return;
+        }
+        if self
+            .last_drop_log
+            .is_some_and(|last| now.saturating_duration_since(last) < DROP_LOG_INTERVAL)
+        {
+            return;
+        }
+        eprintln!(
+            "warn: kernel dropped {} captured packets since last report; traffic totals are understated",
+            self.dropped_packets
+        );
+        self.dropped_packets = 0;
+        self.last_drop_log = Some(now);
     }
 }
 
@@ -407,8 +461,13 @@ fn default_route_interface() -> io::Result<Option<String>> {
         .find(|interface| is_usable_interface(interface)))
 }
 
+// Read the route tables through `/proc/self/net`, never `/proc/net`.
+// The daemon unit sets `ProcSubset=pid`, which hides every non-PID entry at the root of
+// /proc — including the `/proc/net` symlink — so `/proc/net/route` is ENOENT there and this
+// whole fallback would silently return no candidates.
+// `/proc/self/net` is under a PID directory and stays readable either way.
 fn ipv4_default_route_candidates() -> io::Result<Vec<RouteCandidate>> {
-    let Ok(routes) = fs::read_to_string("/proc/net/route") else {
+    let Ok(routes) = fs::read_to_string("/proc/self/net/route") else {
         return Ok(Vec::new());
     };
 
@@ -416,7 +475,7 @@ fn ipv4_default_route_candidates() -> io::Result<Vec<RouteCandidate>> {
 }
 
 fn ipv6_default_route_candidates() -> io::Result<Vec<RouteCandidate>> {
-    let Ok(routes) = fs::read_to_string("/proc/net/ipv6_route") else {
+    let Ok(routes) = fs::read_to_string("/proc/self/net/ipv6_route") else {
         return Ok(Vec::new());
     };
 
@@ -449,6 +508,8 @@ fn parse_ipv4_default_routes(routes: &str) -> Vec<RouteCandidate> {
     candidates
 }
 
+// `/proc/self/net/ipv6_route` columns are:
+// dst(0) dst_plen(1) src(2) src_plen(3) nexthop(4) metric(5) refcnt(6) use(7) flags(8) device(9).
 fn parse_ipv6_default_routes(routes: &str) -> Vec<RouteCandidate> {
     let mut candidates = Vec::new();
 
@@ -461,9 +522,18 @@ fn parse_ipv6_default_routes(routes: &str) -> Vec<RouteCandidate> {
             continue;
         }
 
-        let metric = u32::from_str_radix(fields[6], 16).unwrap_or(u32::MAX);
+        let Ok(flags) = u32::from_str_radix(fields[8], 16) else {
+            continue;
+        };
+        // Unreachable and blackhole default routes are listed with RTF_UP clear; the IPv4
+        // parser already skips them and the two tables feed one shared candidate list.
+        if flags & libc::RTF_UP as u32 == 0 {
+            continue;
+        }
+
+        let metric = u32::from_str_radix(fields[5], 16).unwrap_or(u32::MAX);
         candidates.push(RouteCandidate {
-            interface: fields[fields.len() - 1].to_string(),
+            interface: fields[9].to_string(),
             metric,
         });
     }
@@ -530,14 +600,25 @@ mod tests {
 
     #[test]
     fn ipv6_route_candidates_parse_default_routes_by_metric() {
-        let routes = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 00000000 00000064 00000000 00200200 wg0\n\
-                      20010db8000000000000000000000000 20 00000000000000000000000000000000 00 00000000000000000000000000000000 00000000 00000001 00000000 00200200 eth0\n";
+        // Kernel column order: dst plen src src_plen nexthop metric refcnt use flags device.
+        // The metric is field 5; field 6 is the reference count, which is unrelated to route
+        // priority, so wg0 (metric 0x32 = 50) must win over wlan0 (metric 0x258 = 600) even
+        // though wg0 has the lower reference count.
+        // The unreachable default on lo has RTF_UP clear and the /40 prefix is not a default
+        // route, so neither becomes a candidate.
+        let routes = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000032 00000002 00000000 00000003 wg0\n\
+                      00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000258 00000009 00000000 00000003 wlan0\n\
+                      00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200200 lo\n\
+                      20010db8000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000400 00000001 00000000 00000001 eth0\n";
 
-        let candidates = parse_ipv6_default_routes(routes);
+        let mut candidates = parse_ipv6_default_routes(routes);
+        candidates.sort_by_key(|candidate| candidate.metric);
 
-        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates.len(), 2);
         assert_eq!(candidates[0].interface, "wg0");
-        assert_eq!(candidates[0].metric, 100);
+        assert_eq!(candidates[0].metric, 50);
+        assert_eq!(candidates[1].interface, "wlan0");
+        assert_eq!(candidates[1].metric, 600);
     }
 
     #[test]
