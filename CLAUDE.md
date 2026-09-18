@@ -6,7 +6,8 @@ Magnetar is a Linux TUI for tracing realtime network usage by domain, IP, and DN
 
 - `src/capture.rs`: Linux packet capture and interface tracking.
 - `src/packet.rs`: Ethernet, raw IP, IPv4/IPv6, TCP, and UDP parsing.
-- `src/attribution.rs`: HTTP Host, TLS SNI, DNS traffic, and IP fallback logic.
+- `src/quic.rs`: QUIC Initial packet decryption and CRYPTO-frame extraction for SNI.
+- `src/attribution.rs`: HTTP Host, TLS SNI (TCP and QUIC), DNS traffic, and IP fallback logic.
 - `src/dns.rs`: shared DNS query/response parsing helpers.
 - `src/tracker.rs`: counters, grouping, sorting, live metadata, and tracker state.
 - `src/watchlist.rs`: watched/trusted/ignored rule validation and matching.

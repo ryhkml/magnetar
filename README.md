@@ -26,10 +26,10 @@ Magnetar is a Linux terminal UI for tracing realtime internet traffic by domain,
 - Automatic interface tracking that follows the active egress route, including full-tunnel VPN interfaces such as `wg0` — even when their default route lives in a separate policy-routing table (for example, a `wg-quick` tunnel).
 - Ingress and egress are filtered to `PACKET_HOST` and `PACKET_OUTGOING` so broadcast and multicast traffic do not inflate download totals.
 - Daemon mode for boot-time capture plus a TUI viewer mode for live inspection.
-- Realtime table with endpoint, download rate, upload rate, downloaded total, uploaded total, flow direction, last seen timestamp, and attribution source.
+- Realtime table with endpoint, transport protocol, download rate, upload rate, downloaded total, uploaded total, flow direction, last seen timestamp, and attribution source. TCP and UDP counters stay on separate rows.
 - Per-row live metadata preview without persisting raw payloads.
 - Domain grouping with parent rows and indented endpoint detail rows.
-- Domain attribution from HTTP `Host`, TLS ClientHello SNI, recent DNS A/AAAA response cache, DNS traffic itself, and raw IP fallback.
+- Domain attribution from HTTP `Host`, TLS ClientHello SNI, QUIC Initial SNI, recent DNS A/AAAA response cache, DNS traffic itself, and raw IP fallback.
 - Advisory watchlist labels for watched, trusted, and ignored traffic, with domain, suffix, IP, and CIDR rules available from the CLI and TUI.
 - Watchlist and flow filters for focusing on labeled, unlabeled, inbound, outbound, or bidirectional traffic.
 - Rolling 5-second rate calculation stored per endpoint instead of per packet.
@@ -60,7 +60,7 @@ newgrp magnetar
 magnetar
 ```
 
-Then generate any traffic in another terminal or browser. Domains should appear in the table with live download and upload rates. Press `v` to reveal hidden DNS/IP fallback rows, or `Enter` on a selected row to inspect its live metadata preview.
+Then generate any traffic in another terminal or browser. Domains should appear in the table with live download and upload rates. Press `v` to reveal all hidden DNS/IP fallback rows, or `Enter` on a selected row to inspect its live metadata preview. A hidden row with a live rate is always shown, so in-progress traffic is never invisible.
 
 ## Build
 
@@ -238,7 +238,7 @@ The `Flow` column marks observed direction for the row:
 
 The metadata preview is live-only and capped to the latest 64 events. It surfaces sanitized packet metadata such as HTTP method and path (without query strings), TLS ClientHello SNI, DNS query or response summaries, and TCP/UDP byte summaries. Raw payloads are never written to SQLite.
 
-The footer shows the capture interface status as `Interface: <name>`, `Interface: reconnecting`, or `Interface: no interface`.
+The footer shows the capture interface status as `Interface: <name>`, `Interface: reconnecting`, or `Interface: no interface`. The right side shows one summary line for the visible rows: overall totals plus the TCP and UDP split. Non-TCP/UDP traffic stays in the overall total.
 
 ## Grouping And Attribution
 
@@ -250,7 +250,7 @@ Attribution is evaluated in this priority order:
 
 1. DNS traffic itself.
 2. HTTP `Host` header.
-3. TLS ClientHello SNI.
+3. TLS ClientHello SNI over TCP, or QUIC Initial SNI over UDP/443.
 4. Pending split HTTP/TLS payloads.
 5. Cached connection attribution.
 6. Recent DNS response cache.
@@ -271,12 +271,12 @@ cargo test
 ## Limitations
 
 - Linux only.
-- QUIC/HTTP3 payload parsing is not implemented yet, but the recent DNS cache can still attribute some UDP/443 traffic when DNS responses were observed first.
+- QUIC Initial packets are decrypted to read the client's SNI (QUIC version 1 and version 2), so UDP/443 flows are attributed to a domain without waiting for DNS. QUIC 1-RTT payloads and HTTP/3 request data remain opaque.
 - Split-tunnel VPNs may require `--interface` when the desired VPN interface is not the system default route.
 - Process-to-flow mapping is not implemented yet.
 - Encrypted ClientHello (ECH) can hide the real TLS SNI.
 - DNS cache attribution is best-effort and depends on observing DNS responses before the related traffic.
-- Raw IP fallback is used when `HttpHost`, `TlsSni`, and `DnsCache` cannot identify a domain. It is hidden by default.
+- Raw IP fallback is used when `HttpHost`, `TlsSni`, and `DnsCache` cannot identify a domain. Idle fallback rows are hidden by default; rows with live traffic are always shown.
 
 ## License
 
