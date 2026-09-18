@@ -188,6 +188,7 @@ Fully uninstall Magnetar from the default install locations:
 | `U`     | Sort by total uploaded             |
 | `n`     | Sort by domain/name                |
 | `v`     | Toggle hidden DNS/IP rows          |
+| `/`     | Search endpoints by name           |
 | `f`     | Cycle watchlist filter             |
 | `g`     | Cycle flow filter                  |
 | `w`     | Mark selected row as watched       |
@@ -239,6 +240,8 @@ The `Flow` column marks observed direction for the row:
 The metadata preview is live-only and capped to the latest 64 events. It surfaces sanitized packet metadata such as HTTP method and path (without query strings), TLS ClientHello SNI, DNS query or response summaries, and TCP/UDP byte summaries. Raw payloads are never written to SQLite.
 
 The footer shows the capture interface status as `Interface: <name>`, `Interface: reconnecting`, or `Interface: no interface`. The right side shows one summary line for the visible rows: overall totals plus the TCP and UDP split. Non-TCP/UDP traffic stays in the overall total.
+
+Press `/` to search endpoints by name. The query is matched case-insensitively as a substring of the full endpoint name, so a partial domain, an IP fragment, or a port number all work; a group remains listed only while one of its children matches. While the input is open the footer shows `Search: <query>`; Enter keeps the filter, Esc clears it. The active query appears as `/(<query>)` next to the watchlist and flow markers, and it composes with both.
 
 ## Grouping And Attribution
 
