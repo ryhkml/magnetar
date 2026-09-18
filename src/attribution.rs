@@ -81,6 +81,7 @@ pub struct Attributor {
     dns_cache: HashMap<IpAddr, DnsEntry>,
     connections: HashMap<ConnectionKey, ConnectionEntry>,
     pending_payloads: HashMap<ConnectionKey, PendingPayload>,
+    quic_crypto: HashMap<ConnectionKey, QuicCrypto>,
     pending_payload_cap_hits: u64,
     last_pending_cap_log: Option<Instant>,
     last_prune: Option<Instant>,
@@ -101,6 +102,12 @@ struct PendingPayload {
     seen_at: Instant,
     /// Set once the cap is hit without finding a host, so the connection stops re-buffering.
     gave_up: bool,
+}
+
+/// Reassembled TLS handshake bytes from QUIC Initial packets of one connection.
+struct QuicCrypto {
+    data: Vec<u8>,
+    seen_at: Instant,
 }
 
 impl Attributor {
@@ -127,6 +134,12 @@ impl Attributor {
             if let Some(key) = connection_key {
                 self.remember_connection(key, endpoint.clone(), now);
             }
+            return endpoint;
+        }
+
+        if let Some(key) = connection_key.clone()
+            && let Some(endpoint) = self.attribute_quic(packet, key, now)
+        {
             return endpoint;
         }
 
@@ -170,6 +183,50 @@ impl Attributor {
                 seen_at: now,
             },
         );
+    }
+
+    /// Read the SNI from a QUIC client Initial packet.
+    ///
+    /// Initial packets carry their ClientHello protected with keys derived from the packet's
+    /// destination connection ID, so the name is readable without session keys (RFC 9001
+    /// section 5.2). A ClientHello can span several Initial packets, so the handshake stream
+    /// is reassembled per connection; bytes counted before the name is readable stay on the
+    /// IP row, matching the forward-only attribution policy.
+    fn attribute_quic(
+        &mut self,
+        packet: &Packet<'_>,
+        key: ConnectionKey,
+        now: Instant,
+    ) -> Option<Endpoint> {
+        if packet.protocol != IpProtocol::Udp || packet.direction != TrafficDirection::Upload {
+            return None;
+        }
+
+        let chunk = crate::quic::parse_initial_crypto(packet.payload)?;
+        let entry = self.quic_crypto.entry(key.clone()).or_insert(QuicCrypto {
+            data: Vec::new(),
+            seen_at: now,
+        });
+        entry.seen_at = now;
+
+        let start = usize::try_from(chunk.offset).ok()?;
+        if start == 0 {
+            entry.data.clear();
+        } else if start != entry.data.len() {
+            // A gap or a retransmission of bytes already held; wait for the next Initial.
+            return None;
+        }
+        if entry.data.len() + chunk.data.len() > MAX_PENDING_PAYLOAD {
+            entry.data.clear();
+            return None;
+        }
+        entry.data.extend_from_slice(&chunk.data);
+
+        let host = parse_quic_client_hello(&entry.data)?;
+        let endpoint = attributed_endpoint(host, AttributionSource::TlsSni, packet);
+        self.quic_crypto.remove(&key);
+        self.remember_connection(key, endpoint.clone(), now);
+        Some(endpoint)
     }
 
     fn attribute_pending_payload(
@@ -274,6 +331,8 @@ impl Attributor {
             .retain(|_, entry| now.saturating_duration_since(entry.seen_at) <= CONNECTION_TTL);
         self.pending_payloads
             .retain(|_, entry| now.saturating_duration_since(entry.seen_at) <= PENDING_TTL);
+        self.quic_crypto
+            .retain(|_, entry| now.saturating_duration_since(entry.seen_at) <= PENDING_TTL);
         self.cap_maps();
         self.maybe_log_pending_cap_hits(now);
     }
@@ -307,6 +366,9 @@ impl Attributor {
             MAX_PENDING_PAYLOAD_ENTRIES,
             |e| e.seen_at,
         );
+        evict_oldest_entries(&mut self.quic_crypto, MAX_PENDING_PAYLOAD_ENTRIES, |e| {
+            e.seen_at
+        });
     }
 
     fn maybe_log_pending_cap_hits(&mut self, now: Instant) {
@@ -453,39 +515,55 @@ pub fn parse_tls_sni(payload: &[u8]) -> Option<String> {
         return None;
     }
 
-    let mut offset = 9;
-    offset += 2;
+    parse_client_hello_body(&payload[9..])
+}
+
+/// Read the SNI from the TLS handshake stream of a QUIC CRYPTO frame.
+///
+/// QUIC drops the TLS record layer, so the stream starts with the ClientHello handshake
+/// message itself (RFC 9001 section 4.1.1).
+fn parse_quic_client_hello(crypto: &[u8]) -> Option<String> {
+    if crypto.first() != Some(&1) {
+        return None;
+    }
+    let body_len = (usize::from(*crypto.get(1)?) << 16)
+        | (usize::from(*crypto.get(2)?) << 8)
+        | usize::from(*crypto.get(3)?);
+
+    parse_client_hello_body(crypto.get(4..4 + body_len)?)
+}
+
+/// Parse a ClientHello body, positioned after the handshake type and length.
+fn parse_client_hello_body(body: &[u8]) -> Option<String> {
+    let mut offset = 2;
     offset += 32;
-    let session_len = usize::from(*payload.get(offset)?);
+    let session_len = usize::from(*body.get(offset)?);
     offset += 1 + session_len;
     let cipher_len = usize::from(u16::from_be_bytes([
-        *payload.get(offset)?,
-        *payload.get(offset + 1)?,
+        *body.get(offset)?,
+        *body.get(offset + 1)?,
     ]));
     offset += 2 + cipher_len;
-    let compression_len = usize::from(*payload.get(offset)?);
+    let compression_len = usize::from(*body.get(offset)?);
     offset += 1 + compression_len;
     let extensions_len = usize::from(u16::from_be_bytes([
-        *payload.get(offset)?,
-        *payload.get(offset + 1)?,
+        *body.get(offset)?,
+        *body.get(offset + 1)?,
     ]));
     offset += 2;
     let extensions_end = offset.checked_add(extensions_len)?;
 
-    while offset + 4 <= extensions_end && offset + 4 <= payload.len() {
-        let extension_type = u16::from_be_bytes([payload[offset], payload[offset + 1]]);
-        let extension_len = usize::from(u16::from_be_bytes([
-            payload[offset + 2],
-            payload[offset + 3],
-        ]));
+    while offset + 4 <= extensions_end && offset + 4 <= body.len() {
+        let extension_type = u16::from_be_bytes([body[offset], body[offset + 1]]);
+        let extension_len = usize::from(u16::from_be_bytes([body[offset + 2], body[offset + 3]]));
         offset += 4;
         let extension_end = offset.checked_add(extension_len)?;
-        if extension_end > payload.len() {
+        if extension_end > body.len() {
             return None;
         }
 
         if extension_type == 0 {
-            return parse_sni_extension(&payload[offset..extension_end]);
+            return parse_sni_extension(&body[offset..extension_end]);
         }
 
         offset = extension_end;
@@ -911,6 +989,94 @@ mod tests {
         let endpoint = attributor.attribute(&response, now + Duration::from_secs(2));
         assert_eq!(endpoint.kind, EndpointKind::Domain);
         assert_eq!(endpoint.name, "split.example.com");
+    }
+
+    #[test]
+    fn attributes_quic_initial_sni() {
+        let client_hello = tls_client_hello("video.example.com");
+        let initial = crate::quic::protect_client_initial(1, &[0x83; 8], 0, &client_hello[5..]);
+        let mut attributor = Attributor::default();
+
+        let endpoint = attributor.attribute(
+            &udp_packet(&initial, TrafficDirection::Upload),
+            Instant::now(),
+        );
+
+        assert_eq!(endpoint.kind, EndpointKind::Domain);
+        assert_eq!(endpoint.name, "video.example.com");
+        assert_eq!(endpoint.source, AttributionSource::TlsSni);
+        assert_eq!(endpoint.protocol, IpProtocol::Udp);
+    }
+
+    #[test]
+    fn attributes_quic_sni_split_across_initial_packets() {
+        let client_hello = tls_client_hello("split.example.com")[5..].to_vec();
+        let split = 16;
+        let first = crate::quic::protect_client_initial(1, &[0x11; 8], 0, &client_hello[..split]);
+        let second = crate::quic::protect_client_initial(
+            1,
+            &[0x11; 8],
+            split as u64,
+            &client_hello[split..],
+        );
+        let mut attributor = Attributor::default();
+        let now = Instant::now();
+
+        let endpoint = attributor.attribute(&udp_packet(&first, TrafficDirection::Upload), now);
+        assert_eq!(endpoint.kind, EndpointKind::Ip);
+
+        let endpoint = attributor.attribute(
+            &udp_packet(&second, TrafficDirection::Upload),
+            now + Duration::from_secs(1),
+        );
+        assert_eq!(endpoint.kind, EndpointKind::Domain);
+        assert_eq!(endpoint.name, "split.example.com");
+
+        let endpoint = attributor.attribute(
+            &udp_packet(b"", TrafficDirection::Download),
+            now + Duration::from_secs(2),
+        );
+        assert_eq!(endpoint.kind, EndpointKind::Domain);
+        assert_eq!(endpoint.name, "split.example.com");
+    }
+
+    #[test]
+    fn quic_without_a_readable_sni_stays_on_the_ip_row() {
+        let mut attributor = Attributor::default();
+        let short_header = [0x40u8, 0x01, 0x02, 0x03];
+
+        let endpoint = attributor.attribute(
+            &udp_packet(&short_header, TrafficDirection::Upload),
+            Instant::now(),
+        );
+
+        assert_eq!(endpoint.kind, EndpointKind::Ip);
+        assert_eq!(endpoint.source, AttributionSource::RawIp);
+    }
+
+    fn udp_packet(payload: &[u8], direction: TrafficDirection) -> Packet<'_> {
+        match direction {
+            TrafficDirection::Upload => Packet {
+                protocol: IpProtocol::Udp,
+                source: IpAddr::from([192, 168, 1, 10]),
+                destination: IpAddr::from([93, 184, 216, 34]),
+                source_port: Some(52000),
+                destination_port: Some(443),
+                direction,
+                byte_len: payload.len() as u64,
+                payload,
+            },
+            TrafficDirection::Download => Packet {
+                protocol: IpProtocol::Udp,
+                source: IpAddr::from([93, 184, 216, 34]),
+                destination: IpAddr::from([192, 168, 1, 10]),
+                source_port: Some(443),
+                destination_port: Some(52000),
+                direction,
+                byte_len: payload.len() as u64,
+                payload,
+            },
+        }
     }
 
     fn tcp_packet(payload: &[u8], direction: TrafficDirection) -> Packet<'_> {

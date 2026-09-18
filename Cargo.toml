@@ -10,12 +10,15 @@ keywords = ["linux", "tui", "network", "bandwidth", "sqlite"]
 categories = ["command-line-utilities", "network-programming", "os::linux-apis"]
 
 [dependencies]
+aes-gcm = "0.11.1"
 crossterm = "0.29.0"
+hkdf = "0.13.0"
 libc = "0.2.177"
 ratatui = "0.30.0"
 rusqlite = { version = "0.39.0", features = ["bundled"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
+sha2 = "0.11.0"
 
 [profile.release]
 overflow-checks = true

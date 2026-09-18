@@ -5,6 +5,7 @@ pub mod dns;
 pub mod format;
 pub mod ipc;
 pub mod packet;
+pub mod quic;
 pub mod storage;
 pub mod tracker;
 pub mod ui;
