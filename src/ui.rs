@@ -1,6 +1,7 @@
 use crate::attribution::{AttributionSource, Endpoint};
 use crate::capture::CaptureStatus;
 use crate::format::{format_age, format_bytes, format_rate};
+use crate::packet::IpProtocol;
 use crate::tracker::{
     FlowFilter, PayloadMetadataEvent, SortMode, Tracker, TrafficRow, WatchlistFilter,
 };
@@ -12,7 +13,7 @@ use crossterm::terminal::{
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table};
@@ -142,12 +143,7 @@ impl Ui {
         let rows = &view.rows;
         let interface_status = interface_status(&view.capture_status);
         let total_rows = rows.len();
-        let (total_downloaded, total_uploaded) = visible_totals(rows);
-        let totals_text = format!(
-            "Downloaded {} | Uploaded {}",
-            format_bytes(total_downloaded),
-            format_bytes(total_uploaded),
-        );
+        let totals_text = totals_summary(rows);
         let mut scroll_offset = self.scroll_offset;
         let selected_index = self.selected_index.min(total_rows.saturating_sub(1));
         self.selected_target = rows.get(selected_index).map(PreviewTarget::from_row);
@@ -193,6 +189,7 @@ impl Ui {
                 table_rows,
                 [
                     Constraint::Percentage(30),
+                    Constraint::Length(6),
                     Constraint::Length(11),
                     Constraint::Length(11),
                     Constraint::Length(12),
@@ -205,6 +202,7 @@ impl Ui {
             .header(
                 Row::new([
                     "Endpoint",
+                    "Proto",
                     "Down/s",
                     "Up/s",
                     "Downloaded",
@@ -217,7 +215,12 @@ impl Ui {
             )
             .block(Block::new().title(" Magnetar ").borders(Borders::ALL));
 
-            let totals_width = totals_text.chars().count().min(usize::from(footer.width)) as u16;
+            let totals_width = totals_text
+                .lines()
+                .map(|line| line.chars().count())
+                .max()
+                .unwrap_or(0)
+                .min(usize::from(footer.width)) as u16;
             let [controls, totals] =
                 Layout::horizontal([Constraint::Min(1), Constraint::Length(totals_width)])
                     .areas(footer);
@@ -227,7 +230,7 @@ impl Ui {
                     Style::new().fg(Color::Green),
                 ),
                 Span::raw(format!(
-                    " | h Help | f Filter:{} | g Flow:{} | {}/{}",
+                    " | h Help | f({}) g({}) | {}/{}",
                     view.watchlist_filter.display_label(),
                     view.flow_filter.display_label(),
                     total_rows.min(selected_index + 1),
@@ -244,11 +247,14 @@ impl Ui {
                 Paragraph::new(Text::from(vec![controls_line, status_line])),
                 controls,
             );
-            frame.render_widget(Paragraph::new(totals_text.as_str()), totals);
+            frame.render_widget(
+                Paragraph::new(totals_text.as_str()).alignment(Alignment::Right),
+                totals,
+            );
 
             if show_help {
-                let area = centered_rect(58, 20, frame.area());
-                let help = Paragraph::new(help_text())
+                let area = centered_rect(58, 21, frame.area());
+                let help = Paragraph::new(help_text(view.watchlist_filter, view.flow_filter))
                     .block(Block::new().title(" Help ").borders(Borders::ALL));
                 frame.render_widget(Clear, area);
                 frame.render_widget(help, area);
@@ -369,8 +375,9 @@ fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
     }
 }
 
-fn help_text() -> &'static str {
-    "\
+fn help_text(watchlist_filter: WatchlistFilter, flow_filter: FlowFilter) -> String {
+    format!(
+        "\
 q       Quit
 Up      Move selected row up
 Down    Move selected row down
@@ -382,14 +389,17 @@ D       Sort by total downloaded
 U       Sort by total uploaded
 n       Sort by domain/name
 v       Toggle hidden DNS/IP rows
-f       Cycle watchlist filter
-g       Cycle flow filter
+f       Cycle watchlist filter (now: {})
+g       Cycle flow filter (now: {})
 w       Mark selected row as watched
 t       Mark selected row as trusted
 x       Mark selected row as ignored
 r       Remove selected row watchlist rule
 
-h/Esc   Close help"
+h/Esc   Close help",
+        watchlist_filter.display_label(),
+        flow_filter.display_label(),
+    )
 }
 
 fn info_text() -> &'static str {
@@ -419,6 +429,12 @@ fn metadata_text(view: &TrafficView, row: Option<&TrafficRow>) -> String {
             source_label(row.endpoint.source)
         }
     );
+    if !row.is_group {
+        text.push_str(&format!(
+            "Protocol: {}\n",
+            protocol_label(row.endpoint.protocol)
+        ));
+    }
     if let Some(matched) = row.watchlist_label {
         text.push_str(&format!("Watchlist: {}\n", watchlist_detail(view, matched)));
     }
@@ -666,9 +682,15 @@ fn table_row(row: &TrafficRow, is_last_child: bool, is_selected: bool) -> Row<'s
     } else {
         Cell::from(source)
     };
+    let proto_cell = if is_group {
+        Cell::from("")
+    } else {
+        Cell::from(protocol_label(row.endpoint.protocol))
+    };
 
     let table_row = Row::new([
         name_cell,
+        proto_cell,
         down_rate,
         up_rate,
         Cell::from(format_bytes(row.download_total)),
@@ -734,6 +756,50 @@ fn is_last_child(rows: &[TrafficRow], index: usize) -> bool {
     rows.get(index + 1)
         .map(|next| next.depth == 0)
         .unwrap_or(true)
+}
+
+/// Footer summary on one line: overall totals plus the TCP and UDP split.
+///
+/// Other transports stay in the overall totals but get no segment of their own, because they
+/// are rare and a third number would push the line past the width of a normal terminal.
+fn totals_summary(rows: &[TrafficRow]) -> String {
+    let (total_downloaded, total_uploaded) = visible_totals(rows);
+    let protocol_totals = protocol_totals(rows);
+    format!(
+        "Total ↓ {} ↑ {} | TCP ↓ {} ↑ {} | UDP ↓ {} ↑ {}",
+        format_bytes(total_downloaded),
+        format_bytes(total_uploaded),
+        format_bytes(protocol_totals[0].0),
+        format_bytes(protocol_totals[0].1),
+        format_bytes(protocol_totals[1].0),
+        format_bytes(protocol_totals[1].1),
+    )
+}
+
+fn protocol_label(protocol: IpProtocol) -> &'static str {
+    match protocol {
+        IpProtocol::Tcp => "TCP",
+        IpProtocol::Udp => "UDP",
+        IpProtocol::Other(_) => "OTHER",
+    }
+}
+
+/// Download and upload totals per transport, indexed TCP and UDP.
+///
+/// Endpoint rows are summed rather than group rows, because a group summary folds every
+/// transport into one number and would make a per-protocol split impossible.
+fn protocol_totals(rows: &[TrafficRow]) -> [(u64, u64); 2] {
+    let mut totals = [(0u64, 0u64); 2];
+    for row in rows.iter().filter(|row| !row.is_group) {
+        let index = match row.endpoint.protocol {
+            IpProtocol::Tcp => 0,
+            IpProtocol::Udp => 1,
+            IpProtocol::Other(_) => continue,
+        };
+        totals[index].0 += row.download_total;
+        totals[index].1 += row.upload_total;
+    }
+    totals
 }
 
 fn visible_totals(rows: &[TrafficRow]) -> (u64, u64) {
@@ -843,14 +909,15 @@ mod tests {
     }
 
     #[test]
-    fn help_text_mentions_watchlist_shortcuts() {
-        let text = help_text();
+    fn help_text_mentions_watchlist_shortcuts_and_filter_state() {
+        let text = help_text(WatchlistFilter::Watched, FlowFilter::In);
 
         assert!(text.contains("w       Mark selected row as watched"));
         assert!(text.contains("t       Mark selected row as trusted"));
         assert!(text.contains("x       Mark selected row as ignored"));
         assert!(text.contains("r       Remove selected row watchlist rule"));
-        assert!(text.contains("g       Cycle flow filter"));
+        assert!(text.contains("f       Cycle watchlist filter (now: watched)"));
+        assert!(text.contains("g       Cycle flow filter (now: in)"));
     }
 
     #[test]
@@ -864,6 +931,37 @@ mod tests {
         ];
 
         assert_eq!(visible_totals(&rows), (600, 60));
+    }
+
+    #[test]
+    fn protocol_totals_split_endpoint_rows_without_double_counting_groups() {
+        let rows = vec![
+            traffic_row("example.com", true, 400, 40),
+            traffic_row_with_protocol("api.example.com", false, IpProtocol::Tcp, 100, 10),
+            traffic_row_with_protocol("cdn.example.com", false, IpProtocol::Udp, 300, 30),
+            traffic_row_with_protocol("random.example.com", false, IpProtocol::Udp, 50, 5),
+            traffic_row_with_protocol("icmp.example.com", false, IpProtocol::Other(58), 7, 3),
+        ];
+
+        assert_eq!(protocol_totals(&rows), [(100, 10), (350, 35)]);
+    }
+
+    #[test]
+    fn totals_summary_fits_on_one_line() {
+        let rows = vec![
+            traffic_row("example.com", true, 4_096, 2_048),
+            traffic_row_with_protocol("api.example.com", false, IpProtocol::Tcp, 1_024, 512),
+            traffic_row_with_protocol("cdn.example.com", false, IpProtocol::Udp, 3_072, 1_536),
+            traffic_row_with_protocol("icmp.example.com", false, IpProtocol::Other(58), 7, 3),
+        ];
+
+        let text = totals_summary(&rows);
+
+        assert!(!text.contains('\n'), "footer totals must not stack");
+        assert!(text.contains("Total ↓"));
+        assert!(text.contains("TCP ↓"));
+        assert!(text.contains("UDP ↓"));
+        assert!(!text.contains("Other"));
     }
 
     #[test]
@@ -1039,12 +1137,28 @@ mod tests {
         download_total: u64,
         upload_total: u64,
     ) -> TrafficRow {
+        traffic_row_with_protocol(
+            name,
+            is_group,
+            IpProtocol::Tcp,
+            download_total,
+            upload_total,
+        )
+    }
+
+    fn traffic_row_with_protocol(
+        name: &str,
+        is_group: bool,
+        protocol: IpProtocol,
+        download_total: u64,
+        upload_total: u64,
+    ) -> TrafficRow {
         TrafficRow {
             endpoint: Endpoint {
                 kind: EndpointKind::Domain,
                 name: name.to_string(),
                 source: AttributionSource::TlsSni,
-                protocol: IpProtocol::Tcp,
+                protocol,
             },
             display_name: name.to_string(),
             depth: if is_group { 0 } else { 1 },

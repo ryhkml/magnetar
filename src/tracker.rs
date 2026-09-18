@@ -660,7 +660,14 @@ pub fn rows_from_endpoint_snapshots(
 ) -> Vec<TrafficRow> {
     let raw_rows = endpoints
         .iter()
-        .filter(|row| show_hidden || row.endpoint.kind == EndpointKind::Domain)
+        // Idle IP fallback and DNS rows stay hidden, but a row with a live rate is traffic
+        // happening right now, so it must not be invisible in the default view.
+        .filter(|row| {
+            show_hidden
+                || row.endpoint.kind == EndpointKind::Domain
+                || row.download_rate > 0.0
+                || row.upload_rate > 0.0
+        })
         .filter(|row| flow_filter_matches(row, flow_filter))
         .filter(|row| {
             watchlist_filter_matches(row_label_for_flow(row, flow_filter), watchlist_filter)
@@ -749,8 +756,7 @@ fn group_rows(rows: Vec<TrafficRow>, sort_mode: SortMode) -> Vec<TrafficRow> {
     }
 
     let mut grouped = Vec::new();
-    for (group, children) in groups {
-        let mut children = merge_child_rows(children);
+    for (group, mut children) in groups {
         sort_child_rows(&mut children, sort_mode);
         let summary = group_summary(&group, &children);
         grouped.push((summary, children));
@@ -767,65 +773,35 @@ fn group_rows(rows: Vec<TrafficRow>, sort_mode: SortMode) -> Vec<TrafficRow> {
     output
 }
 
-fn merge_child_rows(rows: Vec<TrafficRow>) -> Vec<TrafficRow> {
-    let mut merged: HashMap<ChildKey, TrafficRow> = HashMap::new();
-
-    for row in rows {
-        let key = ChildKey::new(&row);
-        let Some(existing) = merged.get_mut(&key) else {
-            merged.insert(key, row);
-            continue;
-        };
-
-        existing.download_total += row.download_total;
-        existing.upload_total += row.upload_total;
-        existing.download_rate += row.download_rate;
-        existing.upload_rate += row.upload_rate;
-        existing.last_seen = existing.last_seen.max(row.last_seen);
-        if existing.watchlist_label.is_none() {
-            existing.watchlist_label = row.watchlist_label;
-        }
-        if existing.watchlist_label_in.is_none() {
-            existing.watchlist_label_in = row.watchlist_label_in;
-        }
-        if existing.watchlist_label_out.is_none() {
-            existing.watchlist_label_out = row.watchlist_label_out;
-        }
-    }
-
-    merged.into_values().collect()
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ChildKey {
-    kind: EndpointKind,
-    display_name: String,
-    source: crate::attribution::AttributionSource,
-}
-
-impl ChildKey {
-    fn new(row: &TrafficRow) -> Self {
-        Self {
-            kind: row.endpoint.kind,
-            display_name: row.display_name.clone(),
-            source: row.endpoint.source,
-        }
-    }
-}
-
 fn sort_child_rows(children: &mut [TrafficRow], sort_mode: SortMode) {
     match sort_mode {
         SortMode::Name => children.sort_by(|a, b| {
             a.display_name
                 .cmp(&b.display_name)
                 .then_with(|| a.endpoint.source.cmp(&b.endpoint.source))
+                .then_with(|| {
+                    protocol_rank(a.endpoint.protocol).cmp(&protocol_rank(b.endpoint.protocol))
+                })
         }),
         _ => children.sort_by(|a, b| {
             b.total_bytes()
                 .cmp(&a.total_bytes())
                 .then_with(|| a.display_name.cmp(&b.display_name))
                 .then_with(|| a.endpoint.source.cmp(&b.endpoint.source))
+                .then_with(|| {
+                    protocol_rank(a.endpoint.protocol).cmp(&protocol_rank(b.endpoint.protocol))
+                })
         }),
+    }
+}
+
+/// Stable ordering for the transports, so a TCP and a UDP child with the same name do not
+/// swap places between redraws.
+fn protocol_rank(protocol: IpProtocol) -> u8 {
+    match protocol {
+        IpProtocol::Tcp => 0,
+        IpProtocol::Udp => 1,
+        IpProtocol::Other(_) => 2,
     }
 }
 
@@ -1371,6 +1347,45 @@ mod tests {
         assert_eq!(snapshot.endpoints[0].watchlist_label, None);
         assert!(!snapshot.watchlist_editing);
         assert!(snapshot.watchlist_rules.is_empty());
+    }
+
+    #[test]
+    fn hidden_rows_with_a_live_rate_stay_visible() {
+        let endpoint = |name: &str, download_rate: f64| EndpointUsageSnapshot {
+            endpoint: Endpoint {
+                kind: EndpointKind::Ip,
+                name: name.to_string(),
+                source: AttributionSource::RawIp,
+                protocol: IpProtocol::Udp,
+            },
+            download_total: 500,
+            upload_total: 40,
+            download_rate,
+            upload_rate: 0.0,
+            last_seen: 120,
+            watchlist_label: None,
+            watchlist_label_in: None,
+            watchlist_label_out: None,
+        };
+        let endpoints = vec![
+            endpoint("[2404:6800:4003:c01::64]:443", 12.0),
+            endpoint("[2404:6800:4003:c02::64]:443", 0.0),
+        ];
+
+        let rows = rows_from_endpoint_snapshots(
+            &endpoints,
+            false,
+            WatchlistFilter::Default,
+            FlowFilter::All,
+            SortMode::DownloadRate,
+        );
+
+        let names = rows
+            .iter()
+            .map(|row| row.endpoint.name.as_str())
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"[2404:6800:4003:c01::64]:443"));
+        assert!(!names.contains(&"[2404:6800:4003:c02::64]:443"));
     }
 
     #[test]
@@ -2060,7 +2075,7 @@ mod tests {
     }
 
     #[test]
-    fn merges_duplicate_child_rows_with_same_display_name_and_source() {
+    fn keeps_tcp_and_udp_child_rows_separate() {
         let mut tracker = Tracker::new(false);
         tracker.restore(vec![
             TrafficSnapshot {
@@ -2095,9 +2110,26 @@ mod tests {
             .filter(|row| !row.is_group && row.display_name == "mozilla.cloudflare-dns.com")
             .collect::<Vec<_>>();
 
-        assert_eq!(child_rows.len(), 1);
-        assert_eq!(child_rows[0].download_total, 400);
-        assert_eq!(child_rows[0].upload_total, 30);
+        assert_eq!(child_rows.len(), 2);
+        let tcp = child_rows
+            .iter()
+            .find(|row| row.endpoint.protocol == IpProtocol::Tcp)
+            .unwrap();
+        let udp = child_rows
+            .iter()
+            .find(|row| row.endpoint.protocol == IpProtocol::Udp)
+            .unwrap();
+        assert_eq!(tcp.download_total, 100);
+        assert_eq!(tcp.upload_total, 10);
+        assert_eq!(udp.download_total, 300);
+        assert_eq!(udp.upload_total, 20);
+        // The group summary still totals both transports.
+        let group = rows
+            .iter()
+            .find(|row| row.is_group && row.display_name == "cloudflare-dns.com")
+            .unwrap();
+        assert_eq!(group.download_total, 400);
+        assert_eq!(group.upload_total, 30);
     }
 
     #[test]
