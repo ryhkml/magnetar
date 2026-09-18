@@ -1,6 +1,6 @@
 # Magnetar
 
-Magnetar is a Linux terminal UI for tracing realtime internet traffic by domain, IP, and DNS. It captures live packets from the active network interface, attributes traffic to human-readable domains where possible, and persists per-minute aggregates to SQLite so you can review historical bandwidth usage per month.
+Magnetar is a Linux terminal UI for tracing realtime internet traffic by domain, IP, and DNS. It captures packets from the active network interface, attributes them to human-readable domains where possible, and persists per-minute aggregates to SQLite for monthly bandwidth review.
 
 ![Magnetar TUI showing realtime per-domain download and upload bandwidth in a terminal table](screenshot.png)
 
@@ -22,32 +22,29 @@ Magnetar is a Linux terminal UI for tracing realtime internet traffic by domain,
 
 ## Features
 
-- Linux packet capture via `AF_PACKET` raw sockets, no `libpcap` dependency.
-- Automatic interface tracking that follows the active egress route, including full-tunnel VPN interfaces such as `wg0` — even when their default route lives in a separate policy-routing table (for example, a `wg-quick` tunnel).
-- Ingress and egress are filtered to `PACKET_HOST` and `PACKET_OUTGOING` so broadcast and multicast traffic do not inflate download totals.
-- Daemon mode for boot-time capture plus a TUI viewer mode for live inspection.
-- Realtime table with endpoint, transport protocol, download rate, upload rate, downloaded total, uploaded total, flow direction, last seen timestamp, and attribution source. TCP and UDP counters stay on separate rows.
+- Linux packet capture via `AF_PACKET` raw sockets; no `libpcap` dependency.
+- Automatic interface tracking that follows the active egress route, including full-tunnel VPN interfaces such as `wg0` whose default route lives in a separate policy-routing table.
+- Ingress and egress filtered to `PACKET_HOST` and `PACKET_OUTGOING`, so broadcast and multicast traffic do not inflate download totals.
+- Daemon mode for boot-time capture, plus a TUI viewer mode for live inspection.
+- Realtime table with endpoint, protocol, download and upload rates, downloaded and uploaded totals, flow direction, last seen, and attribution source. TCP and UDP counters stay on separate rows.
 - Per-row live metadata preview without persisting raw payloads.
 - Domain grouping with parent rows and indented endpoint detail rows.
-- Domain attribution from HTTP `Host`, TLS ClientHello SNI, QUIC Initial SNI, recent DNS A/AAAA response cache, DNS traffic itself, and raw IP fallback.
-- Advisory watchlist labels for watched, trusted, and ignored traffic, with domain, suffix, IP, and CIDR rules available from the CLI and TUI.
-- Watchlist and flow filters for focusing on labeled, unlabeled, inbound, outbound, or bidirectional traffic.
+- Attribution from HTTP `Host`, TLS ClientHello SNI, QUIC Initial SNI, DNS response cache, DNS traffic itself, and raw IP fallback.
+- Advisory watchlist labels (watched, trusted, ignored) with domain, suffix, IP, and CIDR rules available from the CLI and TUI.
+- Watchlist and flow filters, plus `/` search by endpoint name.
 - Rolling 5-second rate calculation stored per endpoint instead of per packet.
-- SQLite persistence with 1-minute buckets and 13-month default retention.
-- Current-month totals are restored from SQLite on startup.
-- Monthly Markdown reports are generated automatically for completed months, including watchlist summaries.
-- Single Rust binary, no runtime services beyond `systemd` for daemon mode.
+- SQLite persistence with 1-minute buckets and 13-month default retention; current-month totals are restored on startup.
+- Monthly Markdown reports for completed months, including watchlist summaries.
+- Single Rust binary; `systemd` is the only runtime service, and only for daemon mode.
 
 ## Requirements
 
 - Linux.
-- Rust toolchain with Cargo (for building from source).
-- Standard userland tools used by the installer: `sudo`, `setcap`, `getcap`, `sha256sum`, `install`, `getent`, and `id`.
-- Permission to capture packets, either by running as root or by assigning Linux capabilities to the installed binary (the installer does this for you).
+- Rust toolchain with Cargo, to build from source.
+- Installer userland tools: `sudo`, `setcap`, `getcap`, `sha256sum`, `install`, `getent`, and `id`.
+- Permission to capture packets: run as root, or install the binary with Linux capabilities (the installer does this).
 
 ## Quick Start
-
-The fastest path from clone to live tracing:
 
 ```bash
 # 1. Build and install the daemon
@@ -60,7 +57,7 @@ newgrp magnetar
 magnetar
 ```
 
-Then generate any traffic in another terminal or browser. Domains should appear in the table with live download and upload rates. Press `v` to reveal all hidden DNS/IP fallback rows, or `Enter` on a selected row to inspect its live metadata preview. A hidden row with a live rate is always shown, so in-progress traffic is never invisible.
+Generate traffic in another terminal or browser; domains appear with live rates. Press `v` to reveal hidden DNS/IP fallback rows, or `Enter` on a selected row for its live metadata preview. Rows carrying live traffic are always visible.
 
 ## Build
 
@@ -78,7 +75,7 @@ Install or update Magnetar for user-run tracing:
 ./scripts/install.sh
 ```
 
-Install or update Magnetar as a daemon for boot-time capture:
+Install or update the boot-time daemon instead:
 
 ```bash
 ./scripts/install.sh --daemon
@@ -100,15 +97,13 @@ If the installer added your user to the `magnetar` group, refresh the shell with
 
 ## Run
 
-Run the TUI. If the daemon is active, this connects as a viewer; otherwise it captures directly as the current user:
+Run the TUI. It attaches to the daemon as a viewer when one is active, otherwise it captures directly as the current user:
 
 ```bash
 magnetar
 ```
 
-`--interface` and `--db` apply to direct capture. When the daemon is active, the TUI reads the daemon snapshot and ignores these flags.
-
-In both user-run and daemon mode, Magnetar detects the active egress interface by probing the outbound route, which honors policy routing, so it also follows full-tunnel VPNs whose default route lives in a separate routing table. When such a VPN takes over the default route, capture moves to the VPN interface on the next interface refresh without resetting counters or history. Magnetar intentionally does not capture every interface at once because doing so can double-count tunnel traffic and the encrypted carrier traffic underneath it.
+`--interface` and `--db` apply to direct capture only; with an active daemon the TUI reads the daemon snapshot and ignores both flags.
 
 Run against a specific interface:
 
@@ -116,7 +111,7 @@ Run against a specific interface:
 magnetar --interface eth0
 ```
 
-Use `--interface tun0` or `--interface wg0` when you want to pin tracing to a specific VPN or split-tunnel interface.
+Use `tun0` or `wg0` to pin tracing to a specific VPN or split-tunnel interface.
 
 Use a custom SQLite database path:
 
@@ -130,9 +125,9 @@ Show CLI help:
 magnetar --help
 ```
 
-## Run At Boot
+Interface selection probes the outbound route, which honors policy routing, so Magnetar follows full-tunnel VPNs whose default route lives in a separate table; capture moves to the VPN interface on the next refresh without resetting counters or history. It never captures every interface at once, because that would double-count tunnel traffic and the encrypted carrier traffic underneath it.
 
-Install and start the daemon:
+## Run At Boot
 
 ```bash
 ./scripts/install.sh --daemon
@@ -144,9 +139,7 @@ The service runs:
 /usr/bin/magnetar --db /var/lib/magnetar/magnetar.db
 ```
 
-The unit waits for `network-online.target`, stores history under `/var/lib/magnetar/`, and exposes the viewer socket under `/run/magnetar/`.
-
-Membership in the `magnetar` group grants read access to the live daemon snapshot, including domain/IP history and traffic totals. Treat that group like access to browsing-metadata logs.
+The unit waits for `network-online.target`, keeps history under `/var/lib/magnetar/`, and exposes the viewer socket under `/run/magnetar/`. Membership in the `magnetar` group grants read access to the live snapshot — domain/IP history and traffic totals — so treat it like access to browsing-metadata logs.
 
 Systemd hardening score:
 
@@ -168,7 +161,7 @@ Update an existing daemon install after pulling code changes:
 ./scripts/install.sh --daemon
 ```
 
-Fully uninstall Magnetar from the default install locations:
+Fully uninstall Magnetar from the default install locations (`--yes` skips the prompt):
 
 ```bash
 ./scripts/uninstall.sh
@@ -200,33 +193,14 @@ Fully uninstall Magnetar from the default install locations:
 
 ## Data And Reports
 
-User-mode SQLite path:
+| Mode   | Database path                                                                                                           |
+| ------ | ----------------------------------------------------------------------------------------------------------------------- |
+| User   | `$XDG_DATA_HOME/magnetar/magnetar.db`, falling back to `~/.local/share/magnetar/magnetar.db` when the variable is unset |
+| Daemon | `/var/lib/magnetar/magnetar.db`                                                                                         |
 
-```text
-$XDG_DATA_HOME/magnetar/magnetar.db
-```
+Monthly reports are written next to the database at `reports/YYYY-MM.md`. Neither the SQLite data nor the reports are encrypted; use disk encryption such as LUKS/dm-crypt when the host stores sensitive long-term traffic history or backups.
 
-If `XDG_DATA_HOME` is not set, it falls back to:
-
-```text
-~/.local/share/magnetar/magnetar.db
-```
-
-Daemon-mode SQLite path:
-
-```text
-/var/lib/magnetar/magnetar.db
-```
-
-SQLite data and Markdown reports are not encrypted by Magnetar. Use disk encryption such as LUKS/dm-crypt when the host stores sensitive long-term traffic history or backups.
-
-Monthly reports are written next to the database:
-
-```text
-reports/YYYY-MM.md
-```
-
-The TUI refreshes once per second. `Down/s` and `Up/s` are computed from the last 5 seconds of live traffic. `Downloaded` and `Uploaded` are current-month totals restored from SQLite plus live traffic from the current session. Values use decimal byte units (`KB`, `MB`, `GB`), so `MB/s` is megabytes per second.
+The TUI refreshes once per second. `Down/s` and `Up/s` cover the last 5 seconds of live traffic, while `Downloaded` and `Uploaded` are current-month totals restored from SQLite plus the current session. Values use decimal byte units (`KB`, `MB`, `GB`), so `MB/s` is megabytes per second.
 
 The `Flow` column marks observed direction for the row:
 
@@ -237,17 +211,15 @@ The `Flow` column marks observed direction for the row:
 | `in/out` | Both directions observed |
 | `-`      | No bytes counted yet     |
 
-The metadata preview is live-only and capped to the latest 64 events. It surfaces sanitized packet metadata such as HTTP method and path (without query strings), TLS ClientHello SNI, DNS query or response summaries, and TCP/UDP byte summaries. Raw payloads are never written to SQLite.
+The metadata preview is live-only and capped to the latest 64 events; it shows sanitized packet metadata such as HTTP method and path (without query strings), TLS ClientHello SNI, DNS query or response summaries, and TCP/UDP byte summaries. Raw payloads are never written to SQLite.
 
-The footer shows the capture interface status as `Interface: <name>`, `Interface: reconnecting`, or `Interface: no interface`. The right side shows one summary line for the visible rows: overall totals plus the TCP and UDP split. Non-TCP/UDP traffic stays in the overall total.
+The footer shows the interface status and, on the right, a one-line totals summary of the visible rows: overall, plus the TCP and UDP split. Non-TCP/UDP traffic stays in the overall total.
 
-Press `/` to search endpoints by name. The query is matched case-insensitively as a substring of the full endpoint name, so a partial domain, an IP fragment, or a port number all work; a group remains listed only while one of its children matches. While the input is open the footer shows `Search: <query>`; Enter keeps the filter, Esc clears it. The active query appears as `/(<query>)` next to the watchlist and flow markers, and it composes with both.
+Press `/` to filter rows by endpoint name (case-insensitive substring; partial domains, IP fragments, and ports work). A group stays visible while any child matches, and the active query shows as `/(<query>)` and composes with the watchlist and flow filters. Enter keeps it, Esc clears it.
 
 ## Grouping And Attribution
 
-Domain rows are grouped by registrable parent. For example, YouTube-related endpoints such as `*.googlevideo.com` and `*.ytimg.com` are displayed under `youtube.com`, while the original endpoints remain visible as indented child rows for detail.
-
-Grouping uses a small built-in public suffix list for common two-level suffixes such as `ac.id`, `co.id`, and `co.uk`. It does not aim to mirror the full Mozilla Public Suffix List.
+Domain rows group by registrable parent — for example, `*.googlevideo.com` and `*.ytimg.com` under `youtube.com` — while the original endpoints remain visible as indented child rows. Grouping uses a small built-in suffix list for common two-level suffixes such as `ac.id`, `co.id`, and `co.uk`; it does not aim to mirror the full Mozilla Public Suffix List.
 
 Attribution is evaluated in this priority order:
 
@@ -259,7 +231,7 @@ Attribution is evaluated in this priority order:
 6. Recent DNS response cache.
 7. Raw IP fallback.
 
-DNS cache attribution is best-effort and depends on observing DNS responses before the related traffic. It does not perform DNSSEC or bailiwick validation, so on-path DNS manipulation can mislead attribution. Treat DNS-derived names as observability metadata rather than proof of origin.
+DNS cache attribution is best-effort and needs the DNS response observed before the related traffic. It performs no DNSSEC or bailiwick validation, so on-path DNS manipulation can mislead attribution; treat DNS-derived names as observability metadata rather than proof of origin.
 
 ## Development
 
@@ -274,11 +246,11 @@ cargo test
 ## Limitations
 
 - Linux only.
-- QUIC Initial packets are decrypted to read the client's SNI (QUIC version 1 and version 2), so UDP/443 flows are attributed to a domain without waiting for DNS. QUIC 1-RTT payloads and HTTP/3 request data remain opaque.
+- QUIC Initial packets (versions 1 and 2) are decrypted for the client's SNI; QUIC 1-RTT payloads and HTTP/3 request data stay opaque.
 - Split-tunnel VPNs may require `--interface` when the desired VPN interface is not the system default route.
 - Process-to-flow mapping is not implemented yet.
 - Encrypted ClientHello (ECH) can hide the real TLS SNI.
-- DNS cache attribution is best-effort and depends on observing DNS responses before the related traffic.
+- DNS cache attribution is best-effort, as described in [Grouping And Attribution](#grouping-and-attribution).
 - Raw IP fallback is used when `HttpHost`, `TlsSni`, and `DnsCache` cannot identify a domain. Idle fallback rows are hidden by default; rows with live traffic are always shown.
 
 ## License
