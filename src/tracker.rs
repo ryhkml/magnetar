@@ -110,6 +110,7 @@ pub struct Tracker {
     show_hidden: bool,
     watchlist_filter: WatchlistFilter,
     flow_filter: FlowFilter,
+    endpoint_query: String,
     sort_mode: SortMode,
 }
 
@@ -289,6 +290,7 @@ impl Tracker {
             show_hidden,
             watchlist_filter: WatchlistFilter::Default,
             flow_filter: FlowFilter::All,
+            endpoint_query: String::new(),
             sort_mode: SortMode::DownloadRate,
         }
     }
@@ -360,6 +362,7 @@ impl Tracker {
             self.show_hidden,
             self.watchlist_filter,
             self.flow_filter,
+            &self.endpoint_query,
             self.sort_mode,
         )
     }
@@ -455,6 +458,14 @@ impl Tracker {
 
     pub fn flow_filter(&self) -> FlowFilter {
         self.flow_filter
+    }
+
+    pub fn set_endpoint_query(&mut self, query: String) {
+        self.endpoint_query = query;
+    }
+
+    pub fn endpoint_query(&self) -> &str {
+        &self.endpoint_query
     }
 
     pub fn replace_watchlist(&mut self, watchlist: Arc<WatchlistEngine>) {
@@ -656,8 +667,10 @@ pub fn rows_from_endpoint_snapshots(
     show_hidden: bool,
     watchlist_filter: WatchlistFilter,
     flow_filter: FlowFilter,
+    endpoint_query: &str,
     sort_mode: SortMode,
 ) -> Vec<TrafficRow> {
+    let query = endpoint_query.to_lowercase();
     let raw_rows = endpoints
         .iter()
         // Idle IP fallback and DNS rows stay hidden, but a row with a live rate is traffic
@@ -669,6 +682,7 @@ pub fn rows_from_endpoint_snapshots(
                 || row.upload_rate > 0.0
         })
         .filter(|row| flow_filter_matches(row, flow_filter))
+        .filter(|row| endpoint_query_matches(&row.endpoint.name, &query))
         .filter(|row| {
             watchlist_filter_matches(row_label_for_flow(row, flow_filter), watchlist_filter)
         })
@@ -709,6 +723,12 @@ fn flow_filter_matches(row: &EndpointUsageSnapshot, flow_filter: FlowFilter) -> 
         FlowFilter::Out => row.upload_total > 0,
         FlowFilter::InOut => row.download_total > 0 && row.upload_total > 0,
     }
+}
+
+/// Case-insensitive substring match against the full endpoint name (`domain`, `ip:port`,
+/// `[ipv6]:port`), so a port number or a partial address both work.
+fn endpoint_query_matches(name: &str, query: &str) -> bool {
+    query.is_empty() || name.to_lowercase().contains(query)
 }
 
 fn watchlist_filter_matches(
@@ -1377,6 +1397,7 @@ mod tests {
             false,
             WatchlistFilter::Default,
             FlowFilter::All,
+            "",
             SortMode::DownloadRate,
         );
 
@@ -1430,6 +1451,7 @@ mod tests {
             false,
             WatchlistFilter::Default,
             FlowFilter::All,
+            "",
             SortMode::Name,
         );
 
@@ -1495,6 +1517,7 @@ mod tests {
             false,
             WatchlistFilter::Watched,
             FlowFilter::All,
+            "",
             SortMode::Name,
         );
         let unlabeled = rows_from_endpoint_snapshots(
@@ -1502,6 +1525,7 @@ mod tests {
             false,
             WatchlistFilter::Unlabeled,
             FlowFilter::All,
+            "",
             SortMode::Name,
         );
 
@@ -1556,6 +1580,7 @@ mod tests {
             false,
             WatchlistFilter::All,
             FlowFilter::In,
+            "",
             SortMode::Name,
         );
         let outbound = rows_from_endpoint_snapshots(
@@ -1563,6 +1588,7 @@ mod tests {
             false,
             WatchlistFilter::All,
             FlowFilter::Out,
+            "",
             SortMode::Name,
         );
         let bidirectional = rows_from_endpoint_snapshots(
@@ -1570,6 +1596,7 @@ mod tests {
             false,
             WatchlistFilter::All,
             FlowFilter::InOut,
+            "",
             SortMode::Name,
         );
 
@@ -1599,6 +1626,106 @@ mod tests {
                 .any(|row| row.display_name == "both.example.com")
         );
         assert_eq!(bidirectional.iter().filter(|row| !row.is_group).count(), 1);
+    }
+
+    #[test]
+    fn endpoint_query_matches_case_insensitively_and_drops_empty_groups() {
+        let endpoint = |name: &str| EndpointUsageSnapshot {
+            endpoint: Endpoint {
+                kind: EndpointKind::Domain,
+                name: name.to_string(),
+                source: AttributionSource::TlsSni,
+                protocol: IpProtocol::Tcp,
+            },
+            download_total: 100,
+            upload_total: 10,
+            download_rate: 0.0,
+            upload_rate: 0.0,
+            last_seen: 120,
+            watchlist_label: None,
+            watchlist_label_in: None,
+            watchlist_label_out: None,
+        };
+        let endpoints = vec![
+            endpoint("api.Example.com"),
+            endpoint("cdn.example.com"),
+            endpoint("unrelated.test"),
+        ];
+
+        let rows = rows_from_endpoint_snapshots(
+            &endpoints,
+            false,
+            WatchlistFilter::All,
+            FlowFilter::All,
+            "example",
+            SortMode::Name,
+        );
+
+        let names = rows
+            .iter()
+            .map(|row| row.display_name.as_str())
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"api.Example.com"));
+        assert!(names.contains(&"cdn.example.com"));
+        assert!(names.contains(&"example.com"));
+        assert!(!names.iter().any(|name| name.contains("unrelated")));
+    }
+
+    #[test]
+    fn endpoint_query_matches_ip_and_port_but_not_hidden_idle_rows() {
+        let endpoint = |name: &str, download_rate: f64| EndpointUsageSnapshot {
+            endpoint: Endpoint {
+                kind: EndpointKind::Ip,
+                name: name.to_string(),
+                source: AttributionSource::RawIp,
+                protocol: IpProtocol::Tcp,
+            },
+            download_total: 500,
+            upload_total: 40,
+            download_rate,
+            upload_rate: 0.0,
+            last_seen: 120,
+            watchlist_label: None,
+            watchlist_label_in: None,
+            watchlist_label_out: None,
+        };
+        let endpoints = vec![
+            endpoint("1.2.3.4:443", 12.0),
+            endpoint("1.2.3.5:443", 0.0),
+            endpoint("10.0.0.1:53", 12.0),
+        ];
+
+        let rows = rows_from_endpoint_snapshots(
+            &endpoints,
+            false,
+            WatchlistFilter::All,
+            FlowFilter::All,
+            "3.4",
+            SortMode::Name,
+        );
+
+        let names = rows
+            .iter()
+            .filter(|row| !row.is_group)
+            .map(|row| row.endpoint.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["1.2.3.4:443"]);
+        let groups = rows
+            .iter()
+            .filter(|row| row.is_group)
+            .map(|row| row.display_name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(groups, ["1.2.3.4"]);
+
+        let hidden_match = rows_from_endpoint_snapshots(
+            &endpoints,
+            false,
+            WatchlistFilter::All,
+            FlowFilter::All,
+            "1.2.3.5",
+            SortMode::Name,
+        );
+        assert!(hidden_match.is_empty());
     }
 
     #[test]

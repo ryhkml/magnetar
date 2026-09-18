@@ -198,6 +198,13 @@ pub(crate) fn run_user_tui(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         reset_scroll = true;
                         true
                     }
+                    UiAction::SetSearchQuery => {
+                        runtime
+                            .tracker
+                            .set_endpoint_query(ui.search_query().to_string());
+                        reset_scroll = true;
+                        true
+                    }
                     UiAction::SetWatchlistLabel(label) => {
                         let rows = runtime.tracker.rows(Instant::now());
                         let direction = runtime.tracker.flow_filter().rule_direction();
@@ -307,6 +314,11 @@ pub(crate) fn run_viewer(socket_path: PathBuf) -> Result<(), Box<dyn std::error:
                         reset_scroll = true;
                         true
                     }
+                    UiAction::SetSearchQuery => {
+                        state.endpoint_query = ui.search_query().to_string();
+                        reset_scroll = true;
+                        true
+                    }
                     UiAction::SetWatchlistLabel(label) => {
                         let message = if state.watchlist_editing {
                             match ui.selected_row(&view.rows) {
@@ -371,6 +383,7 @@ struct ViewerState {
     show_hidden: bool,
     watchlist_filter: WatchlistFilter,
     flow_filter: FlowFilter,
+    endpoint_query: String,
     sort_mode: SortMode,
     watchlist_editing: bool,
 }
@@ -381,6 +394,7 @@ impl ViewerState {
             show_hidden: false,
             watchlist_filter: WatchlistFilter::Default,
             flow_filter: FlowFilter::All,
+            endpoint_query: String::new(),
             sort_mode: SortMode::DownloadRate,
             watchlist_editing: false,
         }
@@ -395,6 +409,7 @@ impl ViewerState {
                     self.show_hidden,
                     self.watchlist_filter,
                     self.flow_filter,
+                    &self.endpoint_query,
                     self.sort_mode,
                 )
             }
@@ -429,10 +444,19 @@ fn handle_common_ui_action(ui: &mut Ui, action: UiAction) -> Option<bool> {
             ui.move_down();
             Some(false)
         }
+        UiAction::StartSearch => {
+            ui.start_search();
+            Some(false)
+        }
+        UiAction::EndSearch => {
+            ui.end_search();
+            Some(false)
+        }
         UiAction::Sort(_)
         | UiAction::ToggleHidden
         | UiAction::ToggleWatchlistFilter
         | UiAction::ToggleFlowFilter
+        | UiAction::SetSearchQuery
         | UiAction::SetWatchlistLabel(_)
         | UiAction::RemoveWatchlistRule => None,
     }

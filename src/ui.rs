@@ -6,7 +6,7 @@ use crate::tracker::{
     FlowFilter, PayloadMetadataEvent, SortMode, Tracker, TrafficRow, WatchlistFilter,
 };
 use crate::watchlist::{Label, MatchedLabel, WatchlistRuleSnapshot};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -28,6 +28,53 @@ const MAX_DOMAIN_DISPLAY_CHARS: usize = 41;
 struct KeyDebounce {
     last_code: Option<KeyCode>,
     last_at: Option<Instant>,
+}
+
+#[derive(Default)]
+struct SearchInput {
+    query: String,
+    editing: bool,
+}
+
+impl SearchInput {
+    fn start(&mut self) {
+        self.editing = true;
+    }
+
+    fn clear(&mut self) {
+        self.query.clear();
+        self.editing = false;
+    }
+}
+
+/// Interprets one key press while the search input is open.
+///
+/// Every printable character is text, so hotkeys like `q` or `w` do not fire until the
+/// input closes. Esc clears the query as well, which makes it the single "undo" gesture.
+fn search_key_action(input: &mut SearchInput, key: KeyEvent) -> Option<UiAction> {
+    match key.code {
+        KeyCode::Esc => {
+            input.clear();
+            Some(UiAction::SetSearchQuery)
+        }
+        KeyCode::Enter => {
+            input.editing = false;
+            Some(UiAction::EndSearch)
+        }
+        KeyCode::Backspace => {
+            input.query.pop();
+            Some(UiAction::SetSearchQuery)
+        }
+        KeyCode::Char(character)
+            if !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER) =>
+        {
+            input.query.push(character);
+            Some(UiAction::SetSearchQuery)
+        }
+        _ => None,
+    }
 }
 
 impl KeyDebounce {
@@ -59,6 +106,7 @@ pub struct Ui {
     preview_target: Option<PreviewTarget>,
     status_message: Option<String>,
     status_message_at: Option<Instant>,
+    search: SearchInput,
     debounce: KeyDebounce,
 }
 
@@ -118,6 +166,7 @@ impl Ui {
             preview_target: None,
             status_message: None,
             status_message_at: None,
+            search: SearchInput::default(),
             debounce: KeyDebounce::default(),
         })
     }
@@ -165,6 +214,8 @@ impl Ui {
         let show_info = self.show_info;
         let show_metadata = self.show_metadata;
         let status_message = self.status_message.clone();
+        let search_query = self.search.query.clone();
+        let search_editing = self.search.editing;
 
         self.terminal.draw(|frame| {
             let [body, footer] =
@@ -224,23 +275,36 @@ impl Ui {
             let [controls, totals] =
                 Layout::horizontal([Constraint::Min(1), Constraint::Length(totals_width)])
                     .areas(footer);
+            let search_marker = if search_query.is_empty() {
+                String::new()
+            } else {
+                format!(" /({search_query})")
+            };
             let controls_line = Line::from(vec![
                 Span::styled(
                     format!("Interface: {interface_status}"),
                     Style::new().fg(Color::Green),
                 ),
                 Span::raw(format!(
-                    " | h Help | f({}) g({}) | {}/{}",
+                    " | h Help | f({}) g({}){} | {}/{}",
                     view.watchlist_filter.display_label(),
                     view.flow_filter.display_label(),
+                    search_marker,
                     total_rows.min(selected_index + 1),
                     total_rows,
                 )),
             ]);
-            let status_line = Line::from(Span::styled(
-                status_message.unwrap_or_default(),
-                Style::new().fg(Color::Yellow),
-            ));
+            let status_line = if search_editing {
+                Line::from(Span::styled(
+                    format!("Search: {search_query}"),
+                    Style::new().fg(Color::Cyan),
+                ))
+            } else {
+                Line::from(Span::styled(
+                    status_message.unwrap_or_default(),
+                    Style::new().fg(Color::Yellow),
+                ))
+            };
 
             frame.render_widget(table, body);
             frame.render_widget(
@@ -253,7 +317,7 @@ impl Ui {
             );
 
             if show_help {
-                let area = centered_rect(58, 21, frame.area());
+                let area = centered_rect(58, 22, frame.area());
                 let help = Paragraph::new(help_text(view.watchlist_filter, view.flow_filter))
                     .block(Block::new().title(" Help ").borders(Borders::ALL));
                 frame.render_widget(Clear, area);
@@ -295,6 +359,9 @@ impl Ui {
         };
         if !matches!(key.kind, KeyEventKind::Press) {
             return Ok(None);
+        }
+        if self.search.editing {
+            return Ok(search_key_action(&mut self.search, key));
         }
         if self.debounce.should_block(key.code, Instant::now()) {
             return Ok(None);
@@ -342,6 +409,7 @@ fn ui_action_for_key(code: KeyCode) -> Option<UiAction> {
         KeyCode::Char('n') => UiAction::Sort(SortMode::Name),
         KeyCode::Char('h') => UiAction::ToggleHelp,
         KeyCode::Char('i') => UiAction::ToggleInfo,
+        KeyCode::Char('/') => UiAction::StartSearch,
         KeyCode::Char('f') => UiAction::ToggleWatchlistFilter,
         KeyCode::Char('g') => UiAction::ToggleFlowFilter,
         KeyCode::Char('v') => UiAction::ToggleHidden,
@@ -389,6 +457,7 @@ D       Sort by total downloaded
 U       Sort by total uploaded
 n       Sort by domain/name
 v       Toggle hidden DNS/IP rows
+/       Filter by endpoint name (Esc clears)
 f       Cycle watchlist filter (now: {})
 g       Cycle flow filter (now: {})
 w       Mark selected row as watched
@@ -542,6 +611,23 @@ impl Ui {
         }
     }
 
+    /// Opens the endpoint search input, closing any modal that would otherwise swallow keys.
+    pub fn start_search(&mut self) {
+        self.search.start();
+        self.show_help = false;
+        self.show_info = false;
+        self.show_metadata = false;
+        self.preview_target = None;
+    }
+
+    pub fn end_search(&mut self) {
+        self.search.editing = false;
+    }
+
+    pub fn search_query(&self) -> &str {
+        &self.search.query
+    }
+
     pub fn toggle_metadata(&mut self) {
         if self.show_metadata {
             self.show_metadata = false;
@@ -616,6 +702,9 @@ pub enum UiAction {
     ToggleHidden,
     ToggleWatchlistFilter,
     ToggleFlowFilter,
+    StartSearch,
+    EndSearch,
+    SetSearchQuery,
     SetWatchlistLabel(Label),
     RemoveWatchlistRule,
     MoveUp,
@@ -909,6 +998,71 @@ mod tests {
     }
 
     #[test]
+    fn search_shortcut_key_maps_to_action() {
+        assert_eq!(
+            ui_action_for_key(KeyCode::Char('/')),
+            Some(UiAction::StartSearch)
+        );
+    }
+
+    #[test]
+    fn search_input_treats_hotkeys_as_text() {
+        let mut input = SearchInput::default();
+        input.start();
+
+        assert_eq!(
+            search_key_action(&mut input, KeyEvent::from(KeyCode::Char('w'))),
+            Some(UiAction::SetSearchQuery)
+        );
+        assert_eq!(input.query, "w");
+
+        assert_eq!(
+            search_key_action(&mut input, KeyEvent::from(KeyCode::Char('q'))),
+            Some(UiAction::SetSearchQuery)
+        );
+        assert_eq!(input.query, "wq");
+    }
+
+    #[test]
+    fn search_enter_keeps_query_and_esc_clears_it() {
+        let mut input = SearchInput::default();
+        input.start();
+        input.query.push_str("example");
+
+        assert_eq!(
+            search_key_action(&mut input, KeyEvent::from(KeyCode::Enter)),
+            Some(UiAction::EndSearch)
+        );
+        assert!(!input.editing);
+        assert_eq!(input.query, "example");
+
+        input.start();
+        assert_eq!(
+            search_key_action(&mut input, KeyEvent::from(KeyCode::Esc)),
+            Some(UiAction::SetSearchQuery)
+        );
+        assert!(!input.editing);
+        assert!(input.query.is_empty());
+    }
+
+    #[test]
+    fn search_backspace_edits_and_modifier_chords_are_ignored() {
+        let mut input = SearchInput::default();
+        input.start();
+        input.query.push_str("api");
+
+        assert_eq!(
+            search_key_action(&mut input, KeyEvent::from(KeyCode::Backspace)),
+            Some(UiAction::SetSearchQuery)
+        );
+        assert_eq!(input.query, "ap");
+
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(search_key_action(&mut input, ctrl_c), None);
+        assert_eq!(input.query, "ap");
+    }
+
+    #[test]
     fn help_text_mentions_watchlist_shortcuts_and_filter_state() {
         let text = help_text(WatchlistFilter::Watched, FlowFilter::In);
 
@@ -918,6 +1072,7 @@ mod tests {
         assert!(text.contains("r       Remove selected row watchlist rule"));
         assert!(text.contains("f       Cycle watchlist filter (now: watched)"));
         assert!(text.contains("g       Cycle flow filter (now: in)"));
+        assert!(text.contains("/       Filter by endpoint name"));
     }
 
     #[test]

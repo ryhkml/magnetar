@@ -150,6 +150,7 @@ pub fn snapshot_to_view(
     show_hidden: bool,
     watchlist_filter: WatchlistFilter,
     flow_filter: crate::tracker::FlowFilter,
+    endpoint_query: &str,
     sort_mode: crate::tracker::SortMode,
 ) -> TrafficView {
     TrafficView {
@@ -158,6 +159,7 @@ pub fn snapshot_to_view(
             show_hidden,
             watchlist_filter,
             flow_filter,
+            endpoint_query,
             sort_mode,
         ),
         capture_status: snapshot.capture_status.clone(),
