@@ -67,15 +67,17 @@ pub fn parse_initial_crypto(packet: &[u8]) -> Option<CryptoChunk> {
 
     let mut offset = 5;
     let dcid_len = usize::from(*packet.get(offset)?);
-    offset += 1;
+    offset = offset.checked_add(1)?;
     let dcid = packet.get(offset..offset.checked_add(dcid_len)?)?;
-    offset += dcid_len;
+    offset = offset.checked_add(dcid_len)?;
     let scid_len = usize::from(*packet.get(offset)?);
-    offset += 1 + scid_len;
+    offset = offset.checked_add(1)?.checked_add(scid_len)?;
     let (token_len, token_len_size) = read_varint(packet, offset)?;
-    offset += token_len_size + usize::try_from(token_len).ok()?;
+    offset = offset
+        .checked_add(token_len_size)?
+        .checked_add(usize::try_from(token_len).ok()?)?;
     let (payload_len, payload_len_size) = read_varint(packet, offset)?;
-    offset += payload_len_size;
+    offset = offset.checked_add(payload_len_size)?;
     let pn_offset = offset;
     let payload_end = pn_offset.checked_add(usize::try_from(payload_len).ok()?)?;
     if payload_end > packet.len() {
@@ -86,31 +88,34 @@ pub fn parse_initial_crypto(packet: &[u8]) -> Option<CryptoChunk> {
     // (RFC 9001 section 5.4.2).
     let sample_start = pn_offset.checked_add(4)?;
     let sample = packet.get(sample_start..sample_start.checked_add(SAMPLE_LEN)?)?;
-    let hp_key = derive(salt, dcid, hp_label, HP_KEY_LEN)?;
+    let hkdf = client_initial_hkdf(salt, dcid)?;
+    let hp_key: [u8; HP_KEY_LEN] = expand_label(&hkdf, hp_label)?;
     let mask = block_mask(&hp_key, sample)?;
 
     let first_unmasked = first ^ (mask[0] & 0x0f);
     let pn_len = usize::from(first_unmasked & 0x03) + 1;
-    let mut header = Vec::with_capacity(pn_offset + pn_len);
+    let pn_end = pn_offset.checked_add(pn_len)?;
+    if pn_end > payload_end {
+        return None;
+    }
+    let mut header = Vec::with_capacity(pn_end);
     header.push(first_unmasked);
     header.extend_from_slice(packet.get(1..pn_offset)?);
     let mut packet_number = 0u64;
     for index in 0..pn_len {
-        let byte = *packet.get(pn_offset + index)? ^ mask[1 + index];
+        let byte = *packet.get(pn_offset.checked_add(index)?)? ^ mask[1 + index];
         header.push(byte);
         packet_number = (packet_number << 8) | u64::from(byte);
     }
 
-    let key = derive(salt, dcid, key_label, KEY_LEN)?;
-    let iv = derive(salt, dcid, iv_label, IV_LEN)?;
-    let mut nonce = [0u8; IV_LEN];
-    nonce.copy_from_slice(&iv);
+    let key: [u8; KEY_LEN] = expand_label(&hkdf, key_label)?;
+    let mut nonce: [u8; IV_LEN] = expand_label(&hkdf, iv_label)?;
     let number = packet_number.to_be_bytes();
     for (index, byte) in number.iter().enumerate() {
         nonce[IV_LEN - number.len() + index] ^= byte;
     }
 
-    let ciphertext = packet.get(pn_offset + pn_len..payload_end)?;
+    let ciphertext = packet.get(pn_end..payload_end)?;
     let cipher = Aes128Gcm::new_from_slice(&key).ok()?;
     let nonce = Nonce::<Aes128Gcm>::try_from(nonce.as_slice()).ok()?;
     let plaintext = cipher
@@ -163,15 +168,15 @@ fn read_varint(buffer: &[u8], offset: usize) -> Option<(u64, usize)> {
 }
 
 /// Derive a client Initial secret with HKDF-Expand-Label (RFC 8446 section 7.1).
-fn derive(salt: &[u8], dcid: &[u8], label: &str, length: usize) -> Option<Vec<u8>> {
+fn client_initial_hkdf(salt: &[u8], dcid: &[u8]) -> Option<Hkdf<Sha256>> {
     let hkdf = Hkdf::<Sha256>::new(Some(salt), dcid);
-    let mut secret = [0u8; 32];
-    hkdf.expand(&hkdf_label(32, "client in"), &mut secret)
-        .ok()?;
+    let secret: [u8; 32] = expand_label(&hkdf, "client in")?;
+    Hkdf::<Sha256>::from_prk(&secret).ok()
+}
 
-    let hkdf = Hkdf::<Sha256>::from_prk(&secret).ok()?;
-    let mut output = vec![0u8; length];
-    hkdf.expand(&hkdf_label(length, label), &mut output).ok()?;
+fn expand_label<const N: usize>(hkdf: &Hkdf<Sha256>, label: &str) -> Option<[u8; N]> {
+    let mut output = [0u8; N];
+    hkdf.expand(&hkdf_label(N, label), &mut output).ok()?;
     Some(output)
 }
 
@@ -220,12 +225,11 @@ pub(crate) fn protect_client_initial(
 
     let packet_number: u64 = 2;
     let pn_len = 4usize;
-    let key = derive(salt, dcid, key_label, KEY_LEN).unwrap();
-    let iv = derive(salt, dcid, iv_label, IV_LEN).unwrap();
-    let hp = derive(salt, dcid, hp_label, HP_KEY_LEN).unwrap();
+    let hkdf = client_initial_hkdf(salt, dcid).unwrap();
+    let key: [u8; KEY_LEN] = expand_label(&hkdf, key_label).unwrap();
+    let mut nonce: [u8; IV_LEN] = expand_label(&hkdf, iv_label).unwrap();
+    let hp: [u8; HP_KEY_LEN] = expand_label(&hkdf, hp_label).unwrap();
 
-    let mut nonce = [0u8; IV_LEN];
-    nonce.copy_from_slice(&iv);
     for (index, byte) in packet_number.to_be_bytes().iter().enumerate() {
         nonce[IV_LEN - 8 + index] ^= byte;
     }
@@ -297,18 +301,35 @@ mod tests {
 
     #[test]
     fn derives_rfc9001_client_initial_keys() {
+        let hkdf = client_initial_hkdf(&SALT_V1, &RFC_DCID).unwrap();
         assert_eq!(
-            derive(&SALT_V1, &RFC_DCID, "quic key", KEY_LEN).unwrap(),
+            expand_label::<KEY_LEN>(&hkdf, "quic key").unwrap(),
             RFC_CLIENT_KEY
         );
         assert_eq!(
-            derive(&SALT_V1, &RFC_DCID, "quic iv", IV_LEN).unwrap(),
+            expand_label::<IV_LEN>(&hkdf, "quic iv").unwrap(),
             RFC_CLIENT_IV
         );
         assert_eq!(
-            derive(&SALT_V1, &RFC_DCID, "quic hp", HP_KEY_LEN).unwrap(),
+            expand_label::<HP_KEY_LEN>(&hkdf, "quic hp").unwrap(),
             RFC_CLIENT_HP
         );
+    }
+
+    #[test]
+    fn rejects_huge_token_len_and_inverted_payload_len_without_panicking() {
+        let mut huge_token = vec![0xc0, 0, 0, 0, 1, 0, 0];
+        huge_token.extend_from_slice(&[0xbf, 0xff, 0xff, 0xff]);
+        huge_token.extend_from_slice(&[0u8; 32]);
+        assert!(parse_initial_crypto(&huge_token).is_none());
+
+        let mut short_payload_with_trailing = vec![0xc3, 0, 0, 0, 1, 8];
+        short_payload_with_trailing.extend_from_slice(&RFC_DCID);
+        short_payload_with_trailing.push(0);
+        short_payload_with_trailing.push(0);
+        short_payload_with_trailing.push(1);
+        short_payload_with_trailing.extend_from_slice(&[0u8; 32]);
+        assert!(parse_initial_crypto(&short_payload_with_trailing).is_none());
     }
 
     #[test]
