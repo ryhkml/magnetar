@@ -107,7 +107,9 @@ pub(crate) fn run_daemon(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     IpcServerResponse::Snapshot(snapshot)
                 }
                 request => {
-                    IpcServerResponse::Edit(handle_watchlist_ipc_request(&mut runtime, request))
+                    let response = handle_watchlist_ipc_request(&mut runtime, request);
+                    snapshot = None;
+                    IpcServerResponse::Edit(response)
                 }
             })?;
         }

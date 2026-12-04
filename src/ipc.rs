@@ -11,12 +11,13 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const IPC_READ_TIMEOUT: Duration = Duration::from_millis(10);
-const IPC_WRITE_TIMEOUT: Duration = Duration::from_millis(10);
+const IPC_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
+const IPC_REQUEST_DEADLINE: Duration = Duration::from_millis(50);
 const MAX_CLIENTS_PER_TICK: usize = 8;
-const MAX_IPC_REQUEST_BYTES: u64 = 64 * 1024;
+const MAX_IPC_REQUEST_BYTES: usize = 4 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -59,7 +60,7 @@ impl IpcServer {
     pub fn bind(path: &Path) -> io::Result<Self> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
-            fs::set_permissions(parent, fs::Permissions::from_mode(0o770))?;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o750))?;
         }
         if path.exists() {
             if UnixStream::connect(path).is_ok() {
@@ -201,11 +202,39 @@ fn send_request(path: &Path, request: &IpcRequest) -> io::Result<String> {
 }
 
 fn read_request(stream: &mut UnixStream) -> io::Result<IpcRequest> {
-    let mut request = String::new();
-    BufReader::new(stream.try_clone()?)
-        .take(MAX_IPC_REQUEST_BYTES)
-        .read_line(&mut request)?;
-    serde_json::from_str::<IpcRequest>(&request).map_err(invalid_data)
+    let deadline = Instant::now() + IPC_REQUEST_DEADLINE;
+    let mut line = Vec::new();
+    let mut chunk = [0u8; 256];
+    loop {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "IPC request deadline exceeded",
+            ));
+        }
+        let read = match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        let received = chunk.get(..read).unwrap_or_default();
+        let newline = received.iter().position(|&byte| byte == b'\n');
+        let payload = received
+            .get(..newline.unwrap_or(received.len()))
+            .unwrap_or_default();
+        if line.len().saturating_add(payload.len()) > MAX_IPC_REQUEST_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "IPC request exceeds size limit",
+            ));
+        }
+        line.extend_from_slice(payload);
+        if newline.is_some() {
+            break;
+        }
+    }
+    serde_json::from_slice::<IpcRequest>(&line).map_err(invalid_data)
 }
 
 fn write_response(stream: &mut UnixStream, response: &IpcServerResponse) -> io::Result<()> {
@@ -265,5 +294,55 @@ mod tests {
             serde_json::from_str::<IpcEditResponse>(&json).unwrap(),
             response
         );
+    }
+
+    #[test]
+    fn bind_sets_socket_dir_to_0750_and_socket_to_0660() {
+        let dir = std::env::temp_dir().join(format!(
+            "magnetar-ipc-perm-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let sock = dir.join("magnetar.sock");
+        let _server = IpcServer::bind(&sock).unwrap();
+
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o750
+        );
+        assert_eq!(
+            fs::metadata(&sock).unwrap().permissions().mode() & 0o777,
+            0o660
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_request_rejects_oversized_unterminated_input_and_slow_trickle() {
+        let (mut client, mut server) = UnixStream::pair().unwrap();
+        server.set_read_timeout(Some(IPC_READ_TIMEOUT)).unwrap();
+        client.write_all(&vec![b'a'; 5 * 1024]).unwrap();
+        drop(client);
+        assert!(read_request(&mut server).is_err());
+
+        let (client, mut server) = UnixStream::pair().unwrap();
+        server.set_read_timeout(Some(IPC_READ_TIMEOUT)).unwrap();
+        let writer = std::thread::spawn(move || {
+            let mut client = client;
+            for _ in 0..20 {
+                if client.write_all(b"{").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let start = std::time::Instant::now();
+        let result = read_request(&mut server);
+        assert!(result.is_err());
+        assert!(start.elapsed() < Duration::from_millis(250));
+        let _ = writer.join();
     }
 }
