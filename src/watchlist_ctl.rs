@@ -217,7 +217,7 @@ pub(crate) fn run_watchlist_command(
                 return Ok(());
             }
 
-            let storage = Storage::open(db_path)?;
+            let mut storage = Storage::open(db_path)?;
             let id = storage.set_watchlist_rule(
                 &parsed_target,
                 parsed_label,

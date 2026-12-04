@@ -6,10 +6,11 @@ use crate::watchlist::{
     Label, Rule, RuleDirection, RuleTarget, WatchlistEngine, label_rank, parse_protocol_storage,
     protocol_storage_key,
 };
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use std::ffi::OsStr;
 use std::num::NonZeroU32;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fs, io};
 
@@ -457,7 +458,8 @@ impl Storage {
                 UNIQUE(target_kind, target_value, protocol, direction)
             );",
         )?;
-        self.migrate_watchlist_direction()
+        self.migrate_watchlist_direction()?;
+        self.migrate_watchlist_unique_index()
     }
 
     pub fn add_watchlist_rule(
@@ -467,30 +469,11 @@ impl Storage {
         protocol: Option<IpProtocol>,
         direction: Option<RuleDirection>,
     ) -> rusqlite::Result<NonZeroU32> {
-        let now = epoch_seconds(SystemTime::now());
-        let protocol_value = protocol.map(protocol_storage_key);
-        let direction_value = direction.map(RuleDirection::as_str);
-        self.conn.execute(
-            "INSERT INTO watchlist_rules (target_kind, target_value, label, protocol, direction, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                target.kind_str(),
-                target.value_str(),
-                label.as_str(),
-                protocol_value,
-                direction_value,
-                now,
-            ],
-        )?;
-        let id = self.conn.last_insert_rowid();
-        u32::try_from(id)
-            .ok()
-            .and_then(NonZeroU32::new)
-            .ok_or_else(|| rusqlite::Error::IntegralValueOutOfRange(0, id))
+        insert_watchlist_rule(&self.conn, target, label, protocol, direction)
     }
 
     pub fn set_watchlist_rule(
-        &self,
+        &mut self,
         target: &RuleTarget,
         label: Label,
         protocol: Option<IpProtocol>,
@@ -500,8 +483,10 @@ impl Storage {
         let target_value = target.value_str();
         let protocol_value = protocol.map(protocol_storage_key);
         let direction_value = direction.map(RuleDirection::as_str);
-        let existing: Option<i64> = self
+        let tx = self
             .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<i64> = tx
             .query_row(
                 "SELECT id
                  FROM watchlist_rules
@@ -514,17 +499,19 @@ impl Storage {
             )
             .optional()?;
 
-        if let Some(id) = existing {
-            self.conn.execute(
+        let id = if let Some(id) = existing {
+            tx.execute(
                 "UPDATE watchlist_rules
                  SET label = ?1
                  WHERE id = ?2",
                 params![label.as_str(), id],
             )?;
-            return nonzero_id(id);
-        }
-
-        self.add_watchlist_rule(target, label, protocol, direction)
+            nonzero_id(id)?
+        } else {
+            insert_watchlist_rule(&tx, target, label, protocol, direction)?
+        };
+        tx.commit()?;
+        Ok(id)
     }
 
     pub fn remove_watchlist_rule(&self, id: NonZeroU32) -> rusqlite::Result<bool> {
@@ -550,10 +537,7 @@ impl Storage {
             let direction_value: Option<String> = row.get(5)?;
             let created_at: i64 = row.get(6)?;
 
-            let id = u32::try_from(id)
-                .ok()
-                .and_then(NonZeroU32::new)
-                .ok_or_else(|| rusqlite::Error::IntegralValueOutOfRange(0, id))?;
+            let id = nonzero_id(id)?;
             let target = RuleTarget::from_storage(&target_kind, &target_value).map_err(|err| {
                 rusqlite::Error::FromSqlConversionFailure(
                     1,
@@ -631,6 +615,48 @@ impl Storage {
              COMMIT;",
         )
     }
+
+    fn migrate_watchlist_unique_index(&self) -> rusqlite::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "DELETE FROM watchlist_rules
+             WHERE id NOT IN (
+                SELECT MAX(id)
+                FROM watchlist_rules
+                GROUP BY target_kind, target_value, COALESCE(protocol, ''), COALESCE(direction, '')
+             );
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_watchlist_rules_unique
+                ON watchlist_rules (
+                    target_kind, target_value, COALESCE(protocol, ''), COALESCE(direction, '')
+                );",
+        )?;
+        tx.commit()
+    }
+}
+
+fn insert_watchlist_rule(
+    conn: &Connection,
+    target: &RuleTarget,
+    label: Label,
+    protocol: Option<IpProtocol>,
+    direction: Option<RuleDirection>,
+) -> rusqlite::Result<NonZeroU32> {
+    let now = epoch_seconds(SystemTime::now());
+    let protocol_value = protocol.map(protocol_storage_key);
+    let direction_value = direction.map(RuleDirection::as_str);
+    conn.execute(
+        "INSERT INTO watchlist_rules (target_kind, target_value, label, protocol, direction, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            target.kind_str(),
+            target.value_str(),
+            label.as_str(),
+            protocol_value,
+            direction_value,
+            now,
+        ],
+    )?;
+    nonzero_id(conn.last_insert_rowid())
 }
 
 struct ReportRow {
@@ -1198,13 +1224,25 @@ pub fn set_owner_only(path: &std::path::Path, mode: u32) -> rusqlite::Result<()>
 }
 
 fn default_db_path() -> rusqlite::Result<PathBuf> {
-    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
+    resolve_db_path(
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+fn resolve_db_path(
+    xdg_data_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> rusqlite::Result<PathBuf> {
+    if let Some(data_home) = xdg_data_home
+        && Path::new(data_home).is_absolute()
+    {
         return Ok(PathBuf::from(data_home)
             .join("magnetar")
             .join("magnetar.db"));
     }
 
-    let Some(home) = std::env::var_os("HOME") else {
+    let Some(home) = home else {
         return Err(rusqlite::Error::ToSqlConversionFailure(
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1568,7 +1606,7 @@ mod tests {
 
     #[test]
     fn set_watchlist_rule_inserts_and_updates_existing_rule() {
-        let storage = Storage {
+        let mut storage = Storage {
             conn: Connection::open_in_memory().unwrap(),
             private: false,
             reports_dir: temp_reports_dir("watchlist-set"),
@@ -1591,7 +1629,7 @@ mod tests {
 
     #[test]
     fn set_watchlist_rule_keeps_protocol_specific_rules_separate() {
-        let storage = Storage {
+        let mut storage = Storage {
             conn: Connection::open_in_memory().unwrap(),
             private: false,
             reports_dir: temp_reports_dir("watchlist-set-protocol"),
@@ -1612,7 +1650,7 @@ mod tests {
 
     #[test]
     fn set_watchlist_rule_keeps_direction_specific_rules_separate() {
-        let storage = Storage {
+        let mut storage = Storage {
             conn: Connection::open_in_memory().unwrap(),
             private: false,
             reports_dir: temp_reports_dir("watchlist-set-direction"),
@@ -1640,6 +1678,76 @@ mod tests {
                 .iter()
                 .any(|rule| rule.direction == Some(RuleDirection::Out))
         );
+    }
+
+    #[test]
+    fn migrate_deduplicates_null_protocol_and_direction_watchlist_rules_and_enforces_uniqueness() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE watchlist_rules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                target_kind TEXT NOT NULL,
+                target_value TEXT NOT NULL,
+                label TEXT NOT NULL,
+                protocol TEXT,
+                direction TEXT,
+                created_at INTEGER NOT NULL,
+                UNIQUE(target_kind, target_value, protocol, direction)
+            );
+            INSERT INTO watchlist_rules (target_kind, target_value, label, protocol, direction, created_at)
+            VALUES
+                ('exact_domain', 'example.com', 'watched', NULL, NULL, 100),
+                ('exact_domain', 'example.com', 'ignored', NULL, NULL, 200);",
+        )
+        .unwrap();
+        let storage = Storage {
+            conn,
+            private: false,
+            reports_dir: temp_reports_dir("dedup"),
+        };
+
+        storage.migrate().unwrap();
+
+        let rules = storage.list_watchlist_rules().unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].label, Label::Ignored);
+
+        let duplicate = storage.add_watchlist_rule(
+            &RuleTarget::ExactDomain("example.com".to_string()),
+            Label::Trusted,
+            None,
+            None,
+        );
+        assert!(duplicate.is_err());
+
+        storage.migrate().unwrap();
+        assert_eq!(storage.list_watchlist_rules().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn resolve_db_path_ignores_empty_or_relative_xdg_data_home() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            resolve_db_path(Some(OsStr::new("")), Some(OsStr::new("/home/alice"))).unwrap(),
+            PathBuf::from("/home/alice/.local/share/magnetar/magnetar.db")
+        );
+        assert_eq!(
+            resolve_db_path(
+                Some(OsStr::new("relative/dir")),
+                Some(OsStr::new("/home/alice"))
+            )
+            .unwrap(),
+            PathBuf::from("/home/alice/.local/share/magnetar/magnetar.db")
+        );
+        assert_eq!(
+            resolve_db_path(
+                Some(OsStr::new("/data/xdg")),
+                Some(OsStr::new("/home/alice"))
+            )
+            .unwrap(),
+            PathBuf::from("/data/xdg/magnetar/magnetar.db")
+        );
+        assert!(resolve_db_path(Some(OsStr::new("")), None).is_err());
     }
 
     fn temp_reports_dir(name: &str) -> PathBuf {
