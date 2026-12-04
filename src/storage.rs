@@ -1395,14 +1395,14 @@ mod tests {
             endpoint,
             download_delta: 10,
             upload_delta: 5,
-            first_seen: UNIX_EPOCH + Duration::from_secs(60),
-            last_seen: UNIX_EPOCH + Duration::from_secs(61),
+            first_seen: UNIX_EPOCH + Duration::from_secs(1_705_320_007),
+            last_seen: UNIX_EPOCH + Duration::from_secs(1_705_320_008),
         };
 
         storage.flush(std::slice::from_ref(&row)).unwrap();
         storage.flush(&[row]).unwrap();
 
-        let rows = storage.load_month("1970-01").unwrap();
+        let rows = storage.load_month("2024-01").unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].download_delta, 20);
         assert_eq!(rows[0].upload_delta, 10);
