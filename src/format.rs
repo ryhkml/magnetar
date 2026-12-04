@@ -1,5 +1,10 @@
 use std::time::{Duration, SystemTime};
 
+#[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "display values only need three significant digits, which f64 holds exactly"
+)]
 pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
@@ -11,12 +16,18 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 
     if unit == 0 {
-        format!("{} {}", value as u64, UNITS[unit])
+        format!("{bytes} {}", UNITS[unit])
     } else {
         format!("{value:.1} {}", UNITS[unit])
     }
 }
 
+#[must_use]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "float to u64 saturates at the bounds, and a negative or NaN rate displays as 0"
+)]
 pub fn format_rate(bytes_per_second: f64) -> String {
     if bytes_per_second == 0.0 {
         return "0".to_string();
@@ -25,6 +36,7 @@ pub fn format_rate(bytes_per_second: f64) -> String {
     format!("{}/s", format_bytes(bytes_per_second as u64))
 }
 
+#[must_use]
 pub fn format_age(time: SystemTime) -> String {
     let age = SystemTime::now()
         .duration_since(time)
@@ -69,6 +81,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::duration_suboptimal_units,
+        reason = "Duration::from_hours needs Rust 1.91 and the crate declares no minimum rust-version"
+    )]
     fn formats_age_units_from_seconds_to_days() {
         assert_eq!(format_duration_age(Duration::from_secs(59)), "59s");
         assert_eq!(format_duration_age(Duration::from_secs(60)), "1m");

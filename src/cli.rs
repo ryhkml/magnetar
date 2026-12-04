@@ -51,7 +51,7 @@ impl Cli {
 
         while let Some(arg) = args.next() {
             match arg.to_str() {
-                Some("--interface") | Some("-i") => {
+                Some("--interface" | "-i") => {
                     cli.interface = Some(next_text(&mut args, "--interface")?);
                 }
                 Some("--db") => {
@@ -60,7 +60,7 @@ impl Cli {
                             .ok_or_else(|| "--db requires a value".to_string())?,
                     ));
                 }
-                Some("--help") | Some("-h") => return Err(CliExit::Help(Self::help())),
+                Some("--help" | "-h") => return Err(CliExit::Help(Self::help())),
                 Some("watchlist") => {
                     cli.command = Some(parse_watchlist(&mut args)?);
                 }
@@ -77,6 +77,7 @@ impl Cli {
         Ok(cli)
     }
 
+    #[must_use]
     pub fn help() -> String {
         "Usage: magnetar [--interface IFACE] [--db PATH]\n\
          \n\

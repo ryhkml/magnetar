@@ -22,6 +22,7 @@ pub enum RuleDirection {
 }
 
 impl RuleDirection {
+    #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "in" => Some(Self::In),
@@ -30,6 +31,7 @@ impl RuleDirection {
         }
     }
 
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::In => "in",
@@ -46,6 +48,7 @@ impl RuleDirection {
 }
 
 impl Label {
+    #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "watched" => Some(Self::Watched),
@@ -55,6 +58,7 @@ impl Label {
         }
     }
 
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Watched => "watched",
@@ -73,6 +77,7 @@ pub enum RuleTarget {
 }
 
 impl RuleTarget {
+    #[must_use]
     pub fn kind_str(&self) -> &'static str {
         match self {
             Self::ExactDomain(_) => "exact_domain",
@@ -82,6 +87,7 @@ impl RuleTarget {
         }
     }
 
+    #[must_use]
     pub fn value_str(&self) -> String {
         match self {
             Self::ExactDomain(d) | Self::DomainSuffix(d) => d.clone(),
@@ -213,6 +219,7 @@ impl WatchlistEngine {
         self.rules.values()
     }
 
+    #[must_use]
     pub fn match_endpoint(&self, endpoint: &Endpoint) -> Option<MatchedLabel> {
         resolve_candidates(
             [
@@ -224,6 +231,7 @@ impl WatchlistEngine {
         )
     }
 
+    #[must_use]
     pub fn match_endpoint_direction(
         &self,
         endpoint: &Endpoint,
@@ -246,7 +254,9 @@ impl WatchlistEngine {
             }
             for (suffix, id) in &self.suffixes {
                 if domain_has_suffix(&name, suffix) {
-                    let labels = label_count(suffix).min(SPECIFICITY_SUFFIX_LABEL_CAP) as u16;
+                    let labels =
+                        u16::try_from(label_count(suffix).min(SPECIFICITY_SUFFIX_LABEL_CAP))
+                            .unwrap_or(u16::MAX);
                     let score = SPECIFICITY_SUFFIX_BASE + labels * 10;
                     self.push_candidate(&mut candidates, *id, score, endpoint.protocol, direction);
                 }
@@ -368,6 +378,7 @@ pub fn resolve_candidates<I: IntoIterator<Item = MatchedLabel>>(
 }
 
 /// Precedence of a label when two rules tie on specificity. Lower wins.
+#[must_use]
 pub fn label_rank(label: Label) -> u8 {
     match label {
         Label::Watched => 0,
@@ -445,6 +456,7 @@ pub fn parse_protocol(value: &str) -> Result<IpProtocol, String> {
     }
 }
 
+#[must_use]
 pub fn protocol_storage_key(protocol: IpProtocol) -> &'static str {
     match protocol {
         IpProtocol::Tcp => "tcp",

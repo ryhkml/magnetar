@@ -42,6 +42,7 @@ pub enum WatchlistFilter {
 }
 
 impl WatchlistFilter {
+    #[must_use]
     pub fn next(self) -> Self {
         match self {
             Self::Default => Self::All,
@@ -53,6 +54,7 @@ impl WatchlistFilter {
         }
     }
 
+    #[must_use]
     pub fn display_label(self) -> &'static str {
         match self {
             Self::Default => "default",
@@ -74,6 +76,7 @@ pub enum FlowFilter {
 }
 
 impl FlowFilter {
+    #[must_use]
     pub fn next(self) -> Self {
         match self {
             Self::All => Self::In,
@@ -83,6 +86,7 @@ impl FlowFilter {
         }
     }
 
+    #[must_use]
     pub fn display_label(self) -> &'static str {
         match self {
             Self::All => "all",
@@ -92,6 +96,7 @@ impl FlowFilter {
         }
     }
 
+    #[must_use]
     pub fn rule_direction(self) -> Option<RuleDirection> {
         match self {
             Self::In => Some(RuleDirection::In),
@@ -161,7 +166,8 @@ impl Default for RateCounter {
 
 impl RateCounter {
     fn record(&mut self, slot: u64, direction: TrafficDirection, bytes: u64) {
-        let bucket = &mut self.buckets[slot as usize % RATE_BUCKET_COUNT];
+        let index = usize::try_from(slot % RATE_BUCKET_COUNT as u64).unwrap_or_default();
+        let bucket = &mut self.buckets[index];
         if bucket.slot != slot {
             *bucket = RateBucket {
                 slot,
@@ -186,6 +192,10 @@ impl RateCounter {
             .unwrap_or(0)
     }
 
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "a rate is an approximate display value, and one window holds far fewer than 2^52 bytes"
+    )]
     fn rate(&self, current_slot: u64) -> (f64, f64) {
         let mut download_bytes = 0;
         let mut upload_bytes = 0;
@@ -232,6 +242,7 @@ pub struct PayloadMetadataEvent {
 }
 
 impl TrafficRow {
+    #[must_use]
     pub fn total_bytes(&self) -> u64 {
         self.download_total.saturating_add(self.upload_total)
     }
@@ -276,10 +287,12 @@ pub struct EndpointUsageSnapshot {
 }
 
 impl Tracker {
+    #[must_use]
     pub fn new(show_hidden: bool) -> Self {
         Self::with_watchlist(show_hidden, Arc::new(WatchlistEngine::default()))
     }
 
+    #[must_use]
     pub fn with_watchlist(show_hidden: bool, watchlist: Arc<WatchlistEngine>) -> Self {
         let now = Instant::now();
         Self {
@@ -411,6 +424,7 @@ impl Tracker {
             .collect()
     }
 
+    #[must_use]
     pub fn metadata_events(&self) -> Vec<PayloadMetadataEvent> {
         self.metadata_events.iter().cloned().collect()
     }
@@ -450,6 +464,7 @@ impl Tracker {
         self.show_hidden = !self.show_hidden;
     }
 
+    #[must_use]
     pub fn show_hidden(&self) -> bool {
         self.show_hidden
     }
@@ -458,6 +473,7 @@ impl Tracker {
         self.watchlist_filter = self.watchlist_filter.next();
     }
 
+    #[must_use]
     pub fn watchlist_filter(&self) -> WatchlistFilter {
         self.watchlist_filter
     }
@@ -466,6 +482,7 @@ impl Tracker {
         self.flow_filter = self.flow_filter.next();
     }
 
+    #[must_use]
     pub fn flow_filter(&self) -> FlowFilter {
         self.flow_filter
     }
@@ -474,6 +491,7 @@ impl Tracker {
         self.endpoint_query = query;
     }
 
+    #[must_use]
     pub fn endpoint_query(&self) -> &str {
         &self.endpoint_query
     }
@@ -494,6 +512,7 @@ impl Tracker {
         self.watchlist = watchlist;
     }
 
+    #[must_use]
     pub fn sort_mode(&self) -> SortMode {
         self.sort_mode
     }
@@ -613,8 +632,7 @@ impl Tracker {
     fn rate_for(&self, endpoint: &Endpoint, current_slot: u64) -> (f64, f64) {
         self.rate_counters
             .get(endpoint)
-            .map(|counter| counter.rate(current_slot))
-            .unwrap_or_default()
+            .map_or((0.0, 0.0), |counter| counter.rate(current_slot))
     }
 
     fn rate_slot(&self, now: Instant) -> u64 {
@@ -623,24 +641,23 @@ impl Tracker {
 
     fn record_metadata(&mut self, packet: &Packet<'_>, endpoint: &Endpoint, wall_time: SystemTime) {
         let seen_at = epoch_seconds(wall_time);
-        let line = match interesting_metadata_line(packet, endpoint) {
-            Some(line) => line,
-            None => {
-                // The generic TCP/UDP fallback fires for nearly every packet, yet only 64
-                // events are ever retained. Collapse a burst from the same endpoint within
-                // the same second into one event so the per-packet `format!`/SocketAddr
-                // allocation is skipped on the hot path.
-                if self
-                    .metadata_events
-                    .iter()
-                    .rev()
-                    .take_while(|event| event.seen_at == seen_at)
-                    .any(|event| event.endpoint == *endpoint)
-                {
-                    return;
-                }
-                generic_metadata_line(packet)
+        let line = if let Some(line) = interesting_metadata_line(packet, endpoint) {
+            line
+        } else {
+            // The generic TCP/UDP fallback fires for nearly every packet, yet only 64
+            // events are ever retained. Collapse a burst from the same endpoint within
+            // the same second into one event so the per-packet `format!`/SocketAddr
+            // allocation is skipped on the hot path.
+            if self
+                .metadata_events
+                .iter()
+                .rev()
+                .take_while(|event| event.seen_at == seen_at)
+                .any(|event| event.endpoint == *endpoint)
+            {
+                return;
             }
+            generic_metadata_line(packet)
         };
 
         self.metadata_events.push_back(PayloadMetadataEvent {
@@ -695,6 +712,7 @@ pub(crate) fn system_time_from_epoch_u64(seconds: u64) -> SystemTime {
         .unwrap_or(UNIX_EPOCH)
 }
 
+#[must_use]
 pub fn rows_from_endpoint_snapshots(
     endpoints: &[EndpointUsageSnapshot],
     show_hidden: bool,
@@ -898,10 +916,7 @@ fn interesting_metadata_line(packet: &Packet<'_>, endpoint: &Endpoint) -> Option
 
         let answers = crate::dns::parse_response(packet.payload);
         if !answers.is_empty() {
-            let name = answers
-                .first()
-                .map(|(_, name)| name.as_str())
-                .unwrap_or("unknown");
+            let name = answers.first().map_or("unknown", |(_, name)| name.as_str());
             return Some(format!(
                 "{direction} DNS response name={} answers={} bytes={}",
                 sanitize_preview_name(name),
@@ -973,8 +988,10 @@ fn sanitize_path(path: &str) -> String {
 
 fn remote_endpoint(packet: &Packet<'_>) -> String {
     let (addr, port) = packet.remote_socket();
-    port.map(|port| SocketAddr::new(addr, port).to_string())
-        .unwrap_or_else(|| addr.to_string())
+    port.map_or_else(
+        || addr.to_string(),
+        |port| SocketAddr::new(addr, port).to_string(),
+    )
 }
 
 fn direction_label(direction: TrafficDirection) -> &'static str {
@@ -1019,16 +1036,13 @@ fn endpoint_display_name(endpoint: &Endpoint) -> String {
 }
 
 pub(crate) fn ip_group_name(name: &str) -> String {
-    parse_ip_endpoint(name)
-        .map(|endpoint| endpoint.addr.to_string())
-        .unwrap_or_else(|| name.to_string())
+    parse_ip_endpoint(name).map_or_else(|| name.to_string(), |endpoint| endpoint.addr.to_string())
 }
 
 pub(crate) fn ip_child_name(name: &str) -> String {
     parse_ip_endpoint(name)
         .and_then(|endpoint| endpoint.port)
-        .map(|port| format!(":{port}"))
-        .unwrap_or_else(|| name.to_string())
+        .map_or_else(|| name.to_string(), |port| format!(":{port}"))
 }
 
 /// Split an IP endpoint name into address and optional port.
@@ -1038,6 +1052,7 @@ pub(crate) fn ip_child_name(name: &str) -> String {
 /// never formatted that way.
 /// This is the one place that walk lives — the watchlist matcher and the watchlist CLI used
 /// to carry their own near-identical copies.
+#[must_use]
 pub fn parse_ip_endpoint(name: &str) -> Option<IpEndpoint> {
     if let Ok(addr) = name.parse::<SocketAddr>() {
         return Some(IpEndpoint {
@@ -1428,7 +1443,7 @@ mod tests {
         let snapshot = serde_json::from_str::<LiveSnapshot>(json).unwrap();
         assert_eq!(snapshot.endpoints[0].watchlist_label, None);
         assert!(!snapshot.watchlist_editing);
-        assert!(snapshot.watchlist_rules.is_empty());
+        assert_eq!(snapshot.watchlist_rules, Vec::new());
     }
 
     #[test]

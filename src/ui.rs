@@ -187,6 +187,10 @@ impl Ui {
         self.draw_view(&view)
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the whole frame is laid out inside one ratatui draw closure that shares its locals"
+    )]
     pub fn draw_view(&mut self, view: &TrafficView) -> io::Result<()> {
         self.clear_expired_status_message(Instant::now());
         let rows = &view.rows;
@@ -266,12 +270,15 @@ impl Ui {
             )
             .block(Block::new().title(" Magnetar ").borders(Borders::ALL));
 
-            let totals_width = totals_text
-                .lines()
-                .map(|line| line.chars().count())
-                .max()
-                .unwrap_or(0)
-                .min(usize::from(footer.width)) as u16;
+            let totals_width = u16::try_from(
+                totals_text
+                    .lines()
+                    .map(|line| line.chars().count())
+                    .max()
+                    .unwrap_or(0),
+            )
+            .unwrap_or(u16::MAX)
+            .min(footer.width);
             let [controls, totals] =
                 Layout::horizontal([Constraint::Min(1), Constraint::Length(totals_width)])
                     .areas(footer);
@@ -498,21 +505,21 @@ fn metadata_text(view: &TrafficView, row: Option<&TrafficRow>) -> String {
         }
     );
     if !row.is_group {
-        text.push_str(&format!(
+        text.extend([format!(
             "Protocol: {}\n",
             protocol_label(row.endpoint.protocol)
-        ));
+        )]);
     }
     if let Some(matched) = row.watchlist_label {
-        text.push_str(&format!("Watchlist: {}\n", watchlist_detail(view, matched)));
+        text.extend([format!("Watchlist: {}\n", watchlist_detail(view, matched))]);
     }
-    text.push_str(&format!(
+    text.extend([format!(
         "Flow: {}\nDownloaded: {}\nUploaded: {}\nLast Seen: {}\n\nRecent Metadata:\n",
         flow_label(row),
         format_bytes(row.download_total),
         format_bytes(row.upload_total),
         format_age(row.last_seen),
-    ));
+    )]);
 
     let mut matched = view
         .metadata_events
@@ -526,13 +533,11 @@ fn metadata_text(view: &TrafficView, row: Option<&TrafficRow>) -> String {
     if matched.is_empty() {
         text.push_str("No live metadata captured for this row yet.\n");
     } else {
-        for event in matched {
-            text.push_str(&format!(
-                "{}  {}\n",
-                format_event_age(event.seen_at),
-                event.line
-            ));
-        }
+        text.extend(
+            matched
+                .into_iter()
+                .map(|event| format!("{}  {}\n", format_event_age(event.seen_at), event.line)),
+        );
     }
 
     text.push_str("\nEsc/Enter Close preview");
@@ -561,7 +566,7 @@ fn watchlist_detail(view: &TrafficView, matched: MatchedLabel) -> String {
     );
     for part in [
         rule.protocol.as_deref(),
-        rule.direction.map(|direction| direction.as_str()),
+        rule.direction.map(crate::watchlist::RuleDirection::as_str),
     ]
     .into_iter()
     .flatten()
@@ -623,6 +628,7 @@ impl Ui {
         self.search.editing = false;
     }
 
+    #[must_use]
     pub fn search_query(&self) -> &str {
         &self.search.query
     }
@@ -651,6 +657,7 @@ impl Ui {
     /// can land on a different endpoint than the highlighted one.
     /// Returning `None` when the row is gone is the safe outcome for an action that writes a
     /// watchlist rule with no confirmation step: refuse rather than guess.
+    #[must_use]
     pub fn selected_row<'a>(&self, rows: &'a [TrafficRow]) -> Option<&'a TrafficRow> {
         self.selected_target.as_ref()?.find(rows)
     }
@@ -841,9 +848,7 @@ fn is_last_child(rows: &[TrafficRow], index: usize) -> bool {
         return false;
     }
 
-    rows.get(index + 1)
-        .map(|next| next.depth == 0)
-        .unwrap_or(true)
+    rows.get(index + 1).is_none_or(|next| next.depth == 0)
 }
 
 /// Footer summary on one line: overall totals plus the TCP and UDP split.
@@ -1044,7 +1049,7 @@ mod tests {
             Some(UiAction::SetSearchQuery)
         );
         assert!(!input.editing);
-        assert!(input.query.is_empty());
+        assert_eq!(input.query, "");
     }
 
     #[test]
@@ -1323,7 +1328,7 @@ mod tests {
                 protocol,
             },
             display_name: name.to_string(),
-            depth: if is_group { 0 } else { 1 },
+            depth: usize::from(!is_group),
             is_group,
             download_total,
             upload_total,

@@ -37,6 +37,7 @@ pub struct Packet<'a> {
 }
 
 impl<'a> Packet<'a> {
+    #[must_use]
     pub fn parse(
         packet: &'a [u8],
         direction: PacketDirection,
@@ -56,6 +57,7 @@ impl<'a> Packet<'a> {
         }
     }
 
+    #[must_use]
     pub fn connection_key(&self) -> Option<ConnectionKey> {
         let source_port = self.source_port?;
         let destination_port = self.destination_port?;
@@ -78,6 +80,7 @@ impl<'a> Packet<'a> {
         })
     }
 
+    #[must_use]
     pub fn remote_socket(&self) -> (IpAddr, Option<u16>) {
         match self.direction {
             TrafficDirection::Upload => (self.destination, self.destination_port),
@@ -127,7 +130,7 @@ fn parse_ipv4(packet: &[u8], direction: PacketDirection) -> Option<Packet<'_>> {
     // Only the first fragment carries a transport header.
     // In a later fragment those bytes are payload, so parsing them yields invented ports and
     // an endpoint named after them; count the bytes but claim no ports.
-    let is_first_fragment = u16::from_be_bytes([packet[6], packet[7]]) & 0x1fff == 0;
+    let is_first_fragment = u16::from_be_bytes([packet[6], packet[7]]).trailing_zeros() >= 13;
     let protocol = match packet[9] {
         6 if is_first_fragment => IpProtocol::Tcp,
         17 if is_first_fragment => IpProtocol::Udp,
@@ -236,14 +239,14 @@ fn walk_ipv6_extensions(packet: &[u8]) -> (u8, usize) {
     (next_header, offset)
 }
 
-fn build_packet<'a>(
+fn build_packet(
     protocol: IpProtocol,
     source: IpAddr,
     destination: IpAddr,
     direction: PacketDirection,
     byte_len: u64,
-    transport: &'a [u8],
-) -> Option<Packet<'a>> {
+    transport: &[u8],
+) -> Option<Packet<'_>> {
     let (source_port, destination_port, payload) = match protocol {
         IpProtocol::Tcp => parse_tcp(transport)?,
         IpProtocol::Udp => parse_udp(transport)?,
@@ -425,7 +428,11 @@ mod tests {
         let ext_len = 8 + 16;
         let mut packet = vec![0; 40 + ext_len + 20 + payload.len()];
         packet[0] = 0x60;
-        packet[4..6].copy_from_slice(&((ext_len + 20 + payload.len()) as u16).to_be_bytes());
+        packet[4..6].copy_from_slice(
+            &u16::try_from(ext_len + 20 + payload.len())
+                .unwrap()
+                .to_be_bytes(),
+        );
         packet[6] = 0; // hop-by-hop
         packet[7] = 64;
         packet[40] = 60; // next: destination options
@@ -479,7 +486,7 @@ mod tests {
         frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
         let ip = &mut frame[14..];
         ip[0] = 0x45;
-        ip[2..4].copy_from_slice(&(ip_len as u16).to_be_bytes());
+        ip[2..4].copy_from_slice(&u16::try_from(ip_len).unwrap().to_be_bytes());
         ip[8] = 64;
         ip[9] = 6;
         ip[12..16].copy_from_slice(&source);

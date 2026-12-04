@@ -1,5 +1,6 @@
 use std::net::IpAddr;
 
+#[must_use]
 pub fn parse_query_name(packet: &[u8]) -> Option<String> {
     if packet.len() < 12 || packet[2] & 0x80 != 0 {
         return None;
@@ -14,6 +15,7 @@ pub fn parse_query_name(packet: &[u8]) -> Option<String> {
     Some(name)
 }
 
+#[must_use]
 pub fn parse_response(packet: &[u8]) -> Vec<(IpAddr, String)> {
     if packet.len() < 12 || packet[2] & 0x80 == 0 {
         return Vec::new();
@@ -34,9 +36,8 @@ pub fn parse_response(packet: &[u8]) -> Vec<(IpAddr, String)> {
 
     let mut answers = Vec::new();
     for _ in 0..ancount {
-        let (name, next) = match read_name(packet, offset) {
-            Some(value) => value,
-            None => break,
+        let Some((name, next)) = read_name(packet, offset) else {
+            break;
         };
         offset = next;
         if offset + 10 > packet.len() {

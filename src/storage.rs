@@ -55,8 +55,7 @@ impl Storage {
 
         let reports_dir = path
             .parent()
-            .map(|parent| parent.join("reports"))
-            .unwrap_or_else(|| PathBuf::from("reports"));
+            .map_or_else(|| PathBuf::from("reports"), |parent| parent.join("reports"));
         let storage = Self {
             conn,
             reports_dir,
@@ -100,8 +99,8 @@ impl Storage {
                     row.endpoint.name,
                     attribution_source(row.endpoint.source),
                     protocol(row.endpoint.protocol),
-                    row.download_delta as i64,
-                    row.upload_delta as i64,
+                    i64::try_from(row.download_delta).unwrap_or(i64::MAX),
+                    i64::try_from(row.upload_delta).unwrap_or(i64::MAX),
                     epoch_seconds(row.first_seen),
                     epoch_seconds(row.last_seen),
                 ])?;
@@ -565,7 +564,7 @@ impl Storage {
                 })?),
             };
             let created_at = UNIX_EPOCH
-                .checked_add(Duration::from_secs(created_at.max(0) as u64))
+                .checked_add(Duration::from_secs(u64::try_from(created_at).unwrap_or(0)))
                 .unwrap_or(UNIX_EPOCH);
 
             Ok(Rule {
@@ -721,68 +720,69 @@ fn push_summary_table(markdown: &mut String, summary: &ReportSummary) {
     markdown.push_str("## Monthly Summary\n\n");
     markdown.push_str("| Metric | Value |\n");
     markdown.push_str("| --- | ---: |\n");
-    markdown.push_str(&format!(
+    let mut rows = vec![format!(
         "| Report Period | {} |\n",
         escape_markdown_table_cell(&summary.period)
-    ));
+    )];
     if summary.total_download > summary.attributed_download {
-        markdown.push_str(&format!(
+        rows.push(format!(
             "| Total Downloaded (Attributed) | {} |\n",
             format_bytes(summary.attributed_download)
         ));
-        markdown.push_str(&format!(
+        rows.push(format!(
             "| Total Downloaded (incl. IP Fallback) | {} |\n",
             format_bytes(summary.total_download)
         ));
     } else {
-        markdown.push_str(&format!(
+        rows.push(format!(
             "| Total Downloaded | {} |\n",
             format_bytes(summary.total_download)
         ));
     }
     if summary.total_upload > summary.attributed_upload {
-        markdown.push_str(&format!(
+        rows.push(format!(
             "| Total Uploaded (Attributed) | {} |\n",
             format_bytes(summary.attributed_upload)
         ));
-        markdown.push_str(&format!(
+        rows.push(format!(
             "| Total Uploaded (incl. IP Fallback) | {} |\n",
             format_bytes(summary.total_upload)
         ));
     } else {
-        markdown.push_str(&format!(
+        rows.push(format!(
             "| Total Uploaded | {} |\n",
             format_bytes(summary.total_upload)
         ));
     }
-    markdown.push_str(&format!(
+    rows.push(format!(
         "| Total Traffic | {} |\n",
         format_bytes(summary.total())
     ));
-    markdown.push_str(&format!(
+    rows.push(format!(
         "| Average Daily Download | {} |\n",
         format_bytes(summary.average_daily_download)
     ));
-    markdown.push_str(&format!(
+    rows.push(format!(
         "| Average Daily Upload | {} |\n",
         format_bytes(summary.average_daily_upload)
     ));
-    markdown.push_str(&format!(
+    rows.push(format!(
         "| Average Daily Traffic | {} |\n",
         format_bytes(summary.average_daily_total())
     ));
-    markdown.push_str(&format!(
+    rows.push(format!(
         "| Active Domain Groups | {} |\n",
         summary.domain_rows
     ));
-    markdown.push_str(&format!(
+    rows.push(format!(
         "| Hidden IP Fallback Rows | {} |\n",
         summary.ip_rows
     ));
-    markdown.push_str(&format!(
+    rows.push(format!(
         "| Last Observed Traffic | {} |\n",
         escape_markdown_table_cell(&summary.last_seen)
     ));
+    markdown.push_str(&rows.concat());
 }
 
 fn push_report_table(markdown: &mut String, rows: &[ReportRow]) {
@@ -793,9 +793,9 @@ fn push_report_table(markdown: &mut String, rows: &[ReportRow]) {
 
     markdown.push_str("| Endpoint | Downloaded | Uploaded | Total | Last Seen | Sources |\n");
     markdown.push_str("| --- | ---: | ---: | ---: | --- | --- |\n");
-    for row in rows {
+    markdown.extend(rows.iter().map(|row| {
         let total = row.download_bytes + row.upload_bytes;
-        markdown.push_str(&format!(
+        format!(
             "| {} | {} | {} | {} | {} | {} |\n",
             escape_markdown_table_cell(&row.endpoint),
             format_bytes(row.download_bytes),
@@ -803,8 +803,8 @@ fn push_report_table(markdown: &mut String, rows: &[ReportRow]) {
             format_bytes(total),
             escape_markdown_table_cell(&row.last_seen),
             escape_markdown_table_cell(&row.sources),
-        ));
-    }
+        )
+    }));
 }
 
 fn push_ranked_table(markdown: &mut String, rows: &[&ReportRow], total: u64) {
@@ -829,47 +829,47 @@ fn push_ranked_table_by(
         return;
     }
 
-    markdown.push_str(&format!(
+    markdown.extend([format!(
         "| Rank | Endpoint | {value_label} | Share | Sources |\n"
-    ));
+    )]);
     markdown.push_str("| ---: | --- | ---: | ---: | --- |\n");
-    for (index, row) in rows.iter().enumerate() {
-        markdown.push_str(&format!(
+    markdown.extend(rows.iter().enumerate().map(|(index, row)| {
+        format!(
             "| {} | {} | {} | {} | {} |\n",
             index + 1,
             escape_markdown_table_cell(&row.endpoint),
             format_bytes(value(row)),
             format_share(value(row), total),
             escape_markdown_table_cell(&row.sources),
-        ));
-    }
+        )
+    }));
 }
 
 fn push_grouped_detail(markdown: &mut String, rows: &[ReportRow], kind: &str) {
     let groups = grouped_report_rows(rows, kind);
     for group in groups.iter().take(20) {
-        markdown.push_str(&format!(
+        markdown.extend([format!(
             "### {}\n\n",
             escape_markdown_table_cell(&group.name)
-        ));
+        )]);
         markdown.push_str("| Row | Sources | Downloaded | Uploaded | Total | Last Seen |\n");
         markdown.push_str("| --- | --- | ---: | ---: | ---: | --- |\n");
-        markdown.push_str(&format!(
+        markdown.extend([format!(
             "| Group: {} | Group | {} | {} | {} | {} |\n",
             escape_markdown_table_cell(&group.name),
             format_bytes(group.download_bytes),
             format_bytes(group.upload_bytes),
             format_bytes(group.total_bytes()),
             escape_markdown_table_cell(&group.last_seen),
-        ));
+        )]);
 
-        for (index, row) in group.rows.iter().enumerate() {
+        markdown.extend(group.rows.iter().enumerate().map(|(index, row)| {
             let branch = if index + 1 == group.rows.len() {
                 "└─"
             } else {
                 "├─"
             };
-            markdown.push_str(&format!(
+            format!(
                 "| {} {} | {} | {} | {} | {} | {} |\n",
                 branch,
                 escape_markdown_table_cell(&group_child_name(row, kind)),
@@ -878,8 +878,8 @@ fn push_grouped_detail(markdown: &mut String, rows: &[ReportRow], kind: &str) {
                 format_bytes(row.upload_bytes),
                 format_bytes(row.download_bytes + row.upload_bytes),
                 escape_markdown_table_cell(&row.last_seen),
-            ));
-        }
+            )
+        }));
         markdown.push('\n');
     }
 }
@@ -888,13 +888,12 @@ fn grouped_report_rows<'a>(rows: &'a [ReportRow], kind: &str) -> Vec<GroupedRepo
     let mut groups = Vec::<GroupedReportRows<'a>>::new();
     for row in rows {
         let name = group_name(row, kind);
-        match groups.iter_mut().find(|group| group.name == name) {
-            Some(group) => group.push(row),
-            None => {
-                let mut group = GroupedReportRows::new(name);
-                group.push(row);
-                groups.push(group);
-            }
+        if let Some(group) = groups.iter_mut().find(|group| group.name == name) {
+            group.push(row);
+        } else {
+            let mut group = GroupedReportRows::new(name);
+            group.push(row);
+            groups.push(group);
         }
     }
 
@@ -938,7 +937,7 @@ impl<'a> GroupedReportRows<'a> {
         self.download_bytes += row.download_bytes;
         self.upload_bytes += row.upload_bytes;
         if row.last_seen > self.last_seen {
-            self.last_seen = row.last_seen.clone();
+            self.last_seen.clone_from(&row.last_seen);
         }
         self.rows.push(row);
     }
@@ -971,16 +970,16 @@ fn push_attribution_table(markdown: &mut String, rows: &[AttributionReportRow]) 
 
     markdown.push_str("| Source | Rows | Downloaded | Uploaded | Notes |\n");
     markdown.push_str("| --- | ---: | ---: | ---: | --- |\n");
-    for row in rows {
-        markdown.push_str(&format!(
+    markdown.extend(rows.iter().map(|row| {
+        format!(
             "| {} | {} | {} | {} | {} |\n",
             escape_markdown_table_cell(&row.source),
             row.row_count,
             format_bytes(row.download_bytes),
             format_bytes(row.upload_bytes),
             attribution_note(&row.source),
-        ));
-    }
+        )
+    }));
 }
 
 fn push_watchlist_table(markdown: &mut String, rows: &[WatchlistReportRow]) {
@@ -991,16 +990,16 @@ fn push_watchlist_table(markdown: &mut String, rows: &[WatchlistReportRow]) {
 
     markdown.push_str("| Label | Rows | Downloaded | Uploaded | Total |\n");
     markdown.push_str("| --- | ---: | ---: | ---: | ---: |\n");
-    for row in rows {
-        markdown.push_str(&format!(
+    markdown.extend(rows.iter().map(|row| {
+        format!(
             "| {} | {} | {} | {} | {} |\n",
             row.label.as_str(),
             row.row_count,
             format_bytes(row.download_bytes),
             format_bytes(row.upload_bytes),
             format_bytes(row.download_bytes + row.upload_bytes),
-        ));
-    }
+        )
+    }));
 }
 
 fn add_watchlist_report_row(
@@ -1026,22 +1025,22 @@ fn add_watchlist_report_row(
 fn push_usage_notes(markdown: &mut String, domains: &[ReportRow], ips: &[ReportRow]) {
     let domain_groups = grouped_report_rows(domains, "domain");
     if let Some(top_domain) = domain_groups.first() {
-        markdown.push_str(&format!(
+        markdown.extend([format!(
             "- `{}` is the largest domain group with {} total traffic.\n",
             escape_markdown_table_cell(&top_domain.name),
             format_bytes(top_domain.total_bytes()),
-        ));
+        )]);
     } else {
         markdown.push_str("- No domain traffic was recorded for this month.\n");
     }
 
     let all_rows = all_report_rows(domains, ips);
     if let Some(top_upload) = top_by_upload(&all_rows).first() {
-        markdown.push_str(&format!(
+        markdown.extend([format!(
             "- `{}` is the largest upload contributor with {} uploaded.\n",
             escape_markdown_table_cell(&top_upload.endpoint),
             format_bytes(top_upload.upload_bytes),
-        ));
+        )]);
     }
 
     markdown.push_str(
@@ -1105,6 +1104,10 @@ fn latest_seen(domains: &[ReportRow], ips: &[ReportRow]) -> Option<String> {
         .map(str::to_string)
 }
 
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "the share is shown with one decimal, so f64 rounding past 2^53 bytes is invisible"
+)]
 fn format_share(value: u64, total: u64) -> String {
     if total == 0 {
         return "0.0%".to_string();
@@ -1202,7 +1205,7 @@ fn map_traffic_snapshot(row: &Row<'_>) -> rusqlite::Result<TrafficSnapshot> {
 /// panics on overflow, and these values come off disk.
 fn system_time_from_epoch(seconds: i64) -> SystemTime {
     UNIX_EPOCH
-        .checked_add(Duration::from_secs(seconds.max(0) as u64))
+        .checked_add(Duration::from_secs(u64::try_from(seconds).unwrap_or(0)))
         .unwrap_or(UNIX_EPOCH)
 }
 
@@ -1257,9 +1260,12 @@ fn bucket_start(time: SystemTime) -> i64 {
 }
 
 fn epoch_seconds(time: SystemTime) -> i64 {
-    time.duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64
+    i64::try_from(
+        time.duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    )
+    .unwrap_or(i64::MAX)
 }
 
 fn endpoint_kind(kind: EndpointKind) -> &'static str {
@@ -1301,8 +1307,7 @@ fn parse_protocol(value: &str) -> IpProtocol {
         other => other
             .strip_prefix("ip-")
             .and_then(|raw| raw.parse::<u8>().ok())
-            .map(IpProtocol::Other)
-            .unwrap_or(IpProtocol::Other(0)),
+            .map_or(IpProtocol::Other(0), IpProtocol::Other),
     }
 }
 
@@ -1484,7 +1489,7 @@ mod tests {
             reports_dir: temp_reports_dir("completed-months"),
         };
         storage.migrate().unwrap();
-        assert!(storage.completed_months().unwrap().is_empty());
+        assert_eq!(storage.completed_months().unwrap(), Vec::<String>::new());
 
         // 2024-01 and 2024-03 carry traffic, 2024-02 does not, so the month walk has to skip
         // a gap and cross year boundaries on its way to the current month.

@@ -10,6 +10,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) const MAX_PACKETS_PER_TICK: usize = 2048;
 pub(crate) const DB_FLUSH_INTERVAL: Duration = Duration::from_secs(1);
+#[allow(
+    clippy::duration_suboptimal_units,
+    reason = "Duration::from_hours needs Rust 1.91 and the crate declares no minimum rust-version"
+)]
 pub(crate) const REPORT_AND_PRUNE_INTERVAL: Duration = Duration::from_secs(60 * 60);
 pub(crate) const INTERFACE_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -25,14 +29,12 @@ pub(crate) struct CaptureRuntime {
 }
 
 impl CaptureRuntime {
-    pub fn new(
+    pub(crate) fn new(
         interface: Option<String>,
         db_path: Option<PathBuf>,
         show_hidden: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let capture_mode = interface
-            .map(CaptureMode::Fixed)
-            .unwrap_or(CaptureMode::Auto);
+        let capture_mode = interface.map_or(CaptureMode::Auto, CaptureMode::Fixed);
         let mut capture = CaptureManager::new(capture_mode);
         refresh_capture(&mut capture)?;
         let storage = Storage::open(db_path)?;
@@ -54,7 +56,7 @@ impl CaptureRuntime {
         })
     }
 
-    pub fn run_periodics(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+    pub(crate) fn run_periodics(&mut self) -> Result<(), Box<dyn std::error::Error>> {
         if self.last_interface_refresh.elapsed() >= INTERFACE_REFRESH_INTERVAL {
             refresh_capture(&mut self.capture)?;
             self.last_interface_refresh = Instant::now();
@@ -123,7 +125,7 @@ impl CaptureRuntime {
         }
     }
 
-    pub fn drain_packets(&mut self) -> io::Result<bool> {
+    pub(crate) fn drain_packets(&mut self) -> io::Result<bool> {
         let now = Instant::now();
         let wall_time = SystemTime::now();
         let mut received_packets = false;
@@ -139,7 +141,7 @@ impl CaptureRuntime {
         Ok(received_packets)
     }
 
-    pub fn next_poll_timeout_ms(&self) -> i32 {
+    pub(crate) fn next_poll_timeout_ms(&self) -> i32 {
         let now = Instant::now();
         let remaining = |last: Instant, interval: Duration| {
             interval
@@ -150,19 +152,19 @@ impl CaptureRuntime {
             self.last_interface_refresh,
             INTERFACE_REFRESH_INTERVAL,
         ));
-        next.min(i32::MAX as u128) as i32
+        i32::try_from(next).unwrap_or(i32::MAX)
     }
 
-    pub fn capture_fd(&self) -> Option<RawFd> {
+    pub(crate) fn capture_fd(&self) -> Option<RawFd> {
         self.capture.raw_fd()
     }
 
-    pub fn live_snapshot(&mut self) -> LiveSnapshot {
+    pub(crate) fn live_snapshot(&mut self) -> LiveSnapshot {
         self.tracker
             .live_snapshot(Instant::now(), self.capture.status())
     }
 
-    pub fn flush(&mut self) -> rusqlite::Result<()> {
+    pub(crate) fn flush(&mut self) -> rusqlite::Result<()> {
         self.tracker.flush(&mut self.storage)
     }
 }

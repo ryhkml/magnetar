@@ -34,6 +34,7 @@ pub enum AttributionSource {
 }
 
 impl AttributionSource {
+    #[must_use]
     pub fn storage_key(self) -> &'static str {
         match self {
             Self::HttpHost => "http_host",
@@ -44,6 +45,7 @@ impl AttributionSource {
         }
     }
 
+    #[must_use]
     pub fn display_label(self) -> &'static str {
         match self {
             Self::HttpHost => "HttpHost",
@@ -54,6 +56,7 @@ impl AttributionSource {
         }
     }
 
+    #[must_use]
     pub fn from_storage_key(value: &str) -> Self {
         match value {
             "http_host" => Self::HttpHost,
@@ -186,9 +189,9 @@ impl Attributor {
 
     /// Read the SNI from a QUIC client Initial packet.
     ///
-    /// Initial packets carry their ClientHello protected with keys derived from the packet's
+    /// Initial packets carry their `ClientHello` protected with keys derived from the packet's
     /// destination connection ID, so the name is readable without session keys (RFC 9001
-    /// section 5.2). A ClientHello can span several Initial packets, so the handshake stream
+    /// section 5.2). A `ClientHello` can span several Initial packets, so the handshake stream
     /// is reassembled per connection; bytes counted before the name is readable stay on the
     /// IP row, matching the forward-only attribution policy.
     fn attribute_quic(
@@ -426,9 +429,10 @@ fn attributed_endpoint(host: String, source: AttributionSource, packet: &Packet<
         let (_, port) = packet.remote_socket();
         return Endpoint {
             kind: EndpointKind::Ip,
-            name: port
-                .map(|port| SocketAddr::new(addr, port).to_string())
-                .unwrap_or_else(|| addr.to_string()),
+            name: port.map_or_else(
+                || addr.to_string(),
+                |port| SocketAddr::new(addr, port).to_string(),
+            ),
             source,
             protocol: packet.protocol,
         };
@@ -456,9 +460,10 @@ fn raw_ip_endpoint(packet: &Packet<'_>) -> Endpoint {
 
     Endpoint {
         kind: EndpointKind::Ip,
-        name: port
-            .map(|port| SocketAddr::new(addr, port).to_string())
-            .unwrap_or_else(|| addr.to_string()),
+        name: port.map_or_else(
+            || addr.to_string(),
+            |port| SocketAddr::new(addr, port).to_string(),
+        ),
         source: AttributionSource::RawIp,
         protocol: packet.protocol,
     }
@@ -482,6 +487,7 @@ pub(crate) fn match_http_method(payload: &[u8]) -> Option<&'static str> {
     .find_map(|(method, prefix)| payload.starts_with(prefix).then_some(method))
 }
 
+#[must_use]
 pub fn parse_http_host(payload: &[u8]) -> Option<String> {
     match_http_method(payload)?;
 
@@ -506,14 +512,15 @@ pub fn parse_http_host(payload: &[u8]) -> Option<String> {
 
 /// The bytes up to the blank line that ends an HTTP request head, or all of them when the
 /// head is still incomplete.
+#[must_use]
 pub fn http_header_block(payload: &[u8]) -> &[u8] {
     payload
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
-        .map(|end| &payload[..end])
-        .unwrap_or(payload)
+        .map_or(payload, |end| &payload[..end])
 }
 
+#[must_use]
 pub fn parse_tls_sni(payload: &[u8]) -> Option<String> {
     let header = payload.get(..5)?;
     if header[0] != 22 {
@@ -540,43 +547,43 @@ fn parse_client_hello_message(crypto: &[u8]) -> Option<String> {
     parse_client_hello_body(crypto.get(4..4usize.checked_add(body_len)?)?)
 }
 
-/// Parse a ClientHello body, positioned after the handshake type and length.
+/// Parse a `ClientHello` body, positioned after the handshake type and length.
 fn parse_client_hello_body(body: &[u8]) -> Option<String> {
-    let mut offset = 2;
-    offset += 32;
+    let mut offset: usize = 2;
+    offset = offset.checked_add(32)?;
     let session_len = usize::from(*body.get(offset)?);
-    offset += 1 + session_len;
-    let cipher_len = usize::from(u16::from_be_bytes([
-        *body.get(offset)?,
-        *body.get(offset + 1)?,
-    ]));
-    offset += 2 + cipher_len;
+    offset = offset.checked_add(1)?.checked_add(session_len)?;
+    let cipher_len = be_u16_at(body, offset)?;
+    offset = offset.checked_add(2)?.checked_add(cipher_len)?;
     let compression_len = usize::from(*body.get(offset)?);
-    offset += 1 + compression_len;
-    let extensions_len = usize::from(u16::from_be_bytes([
-        *body.get(offset)?,
-        *body.get(offset + 1)?,
-    ]));
-    offset += 2;
-    let extensions_end = offset.checked_add(extensions_len)?;
+    offset = offset.checked_add(1)?.checked_add(compression_len)?;
+    let block_len = be_u16_at(body, offset)?;
+    offset = offset.checked_add(2)?;
+    let block_end = offset.checked_add(block_len)?;
 
-    while offset + 4 <= extensions_end && offset + 4 <= body.len() {
-        let extension_type = u16::from_be_bytes([body[offset], body[offset + 1]]);
-        let extension_len = usize::from(u16::from_be_bytes([body[offset + 2], body[offset + 3]]));
-        offset += 4;
-        let extension_end = offset.checked_add(extension_len)?;
-        if extension_end > body.len() {
+    while offset.checked_add(4)? <= block_end && offset.checked_add(4)? <= body.len() {
+        let ext_type = be_u16_at(body, offset)?;
+        let ext_len = be_u16_at(body, offset.checked_add(2)?)?;
+        offset = offset.checked_add(4)?;
+        let ext_end = offset.checked_add(ext_len)?;
+
+        if ext_type == 0 {
+            return parse_sni_extension(body.get(offset..ext_end)?);
+        }
+        if ext_end > body.len() {
             return None;
         }
 
-        if extension_type == 0 {
-            return parse_sni_extension(&body[offset..extension_end]);
-        }
-
-        offset = extension_end;
+        offset = ext_end;
     }
 
     None
+}
+
+fn be_u16_at(data: &[u8], offset: usize) -> Option<usize> {
+    let end = offset.checked_add(2)?;
+    let bytes: [u8; 2] = data.get(offset..end)?.try_into().ok()?;
+    Some(usize::from(u16::from_be_bytes(bytes)))
 }
 
 fn parse_sni_extension(data: &[u8]) -> Option<String> {
@@ -902,7 +909,7 @@ mod tests {
         }
         let entry = attributor.pending_payloads.get(&key).unwrap();
         assert!(entry.gave_up);
-        assert!(entry.payload.is_empty());
+        assert_eq!(entry.payload, Vec::<u8>::new());
     }
 
     #[test]
@@ -1222,14 +1229,15 @@ mod tests {
     fn tls_client_hello(host: &str) -> Vec<u8> {
         let host = host.as_bytes();
         let mut sni_data = Vec::new();
-        sni_data.extend_from_slice(&(host.len() as u16 + 3).to_be_bytes());
+        let host_len = u16::try_from(host.len()).unwrap();
+        sni_data.extend_from_slice(&(host_len + 3).to_be_bytes());
         sni_data.push(0);
-        sni_data.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        sni_data.extend_from_slice(&host_len.to_be_bytes());
         sni_data.extend_from_slice(host);
 
         let mut extensions = Vec::new();
         extensions.extend_from_slice(&0u16.to_be_bytes());
-        extensions.extend_from_slice(&(sni_data.len() as u16).to_be_bytes());
+        extensions.extend_from_slice(&u16::try_from(sni_data.len()).unwrap().to_be_bytes());
         extensions.extend_from_slice(&sni_data);
 
         let mut body = Vec::new();
@@ -1240,23 +1248,19 @@ mod tests {
         body.extend_from_slice(&0x1301u16.to_be_bytes());
         body.push(1);
         body.push(0);
-        body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
+        body.extend_from_slice(&u16::try_from(extensions.len()).unwrap().to_be_bytes());
         body.extend_from_slice(&extensions);
 
         let mut handshake = Vec::new();
         handshake.push(1);
-        let body_len = body.len() as u32;
-        handshake.extend_from_slice(&[
-            ((body_len >> 16) & 0xff) as u8,
-            ((body_len >> 8) & 0xff) as u8,
-            (body_len & 0xff) as u8,
-        ]);
+        let body_len = u32::try_from(body.len()).unwrap();
+        handshake.extend_from_slice(&body_len.to_be_bytes()[1..]);
         handshake.extend_from_slice(&body);
 
         let mut record = Vec::new();
         record.push(22);
         record.extend_from_slice(&[0x03, 0x03]);
-        record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+        record.extend_from_slice(&u16::try_from(handshake.len()).unwrap().to_be_bytes());
         record.extend_from_slice(&handshake);
         record
     }

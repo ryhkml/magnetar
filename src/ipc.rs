@@ -52,6 +52,7 @@ pub struct IpcServer {
     listener: UnixListener,
 }
 
+#[must_use]
 pub fn default_socket_path() -> PathBuf {
     PathBuf::from("/run/magnetar/magnetar.sock")
 }
@@ -79,6 +80,7 @@ impl IpcServer {
         Ok(Self { listener })
     }
 
+    #[must_use]
     pub fn raw_fd(&self) -> RawFd {
         self.listener.as_raw_fd()
     }
@@ -146,6 +148,7 @@ pub fn send_watchlist_remove(path: &Path, rule_id: NonZeroU32) -> io::Result<Ipc
     serde_json::from_str(&line).map_err(invalid_data)
 }
 
+#[must_use]
 pub fn snapshot_to_view(
     snapshot: &LiveSnapshot,
     show_hidden: bool,
@@ -171,6 +174,7 @@ pub fn snapshot_to_view(
     }
 }
 
+#[must_use]
 pub fn unavailable_view() -> TrafficView {
     TrafficView {
         rows: Vec::new(),

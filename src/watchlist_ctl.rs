@@ -104,9 +104,8 @@ fn set_watchlist_rule(
         .set_watchlist_rule(target, label, protocol, direction)
         .map_err(|err| format!("Failed to set watchlist rule: {err}"))?;
     reload_watchlist(runtime)?;
-    let direction_suffix = direction
-        .map(|direction| format!(" {}", direction.as_str()))
-        .unwrap_or_default();
+    let direction_suffix =
+        direction.map_or_else(String::new, |direction| format!(" {}", direction.as_str()));
     Ok(format!(
         "Set {}{} rule #{} for {}",
         label.as_str(),
@@ -213,7 +212,7 @@ pub(crate) fn run_watchlist_command(
                     parsed_direction,
                 )?
             {
-                print_edit_response(response);
+                print_edit_response(&response);
                 return Ok(());
             }
 
@@ -258,10 +257,10 @@ pub(crate) fn run_watchlist_command(
                     .collect(),
             };
             print_rules(
-                rules
+                &rules
                     .into_iter()
                     .filter(|rule| filter.is_none_or(|label| rule.label == Some(label)))
-                    .collect(),
+                    .collect::<Vec<_>>(),
             );
         }
         Command::WatchlistRm { id } => {
@@ -269,7 +268,7 @@ pub(crate) fn run_watchlist_command(
             if db_path.is_none()
                 && let Some(response) = try_daemon_watchlist_remove(id)?
             {
-                print_edit_response(response);
+                print_edit_response(&response);
                 return Ok(());
             }
 
@@ -339,7 +338,7 @@ fn try_daemon_watchlist_remove(
     }
 }
 
-fn print_edit_response(response: IpcEditResponse) {
+fn print_edit_response(response: &IpcEditResponse) {
     if response.ok {
         println!("{}", response.message);
     } else {
@@ -348,12 +347,12 @@ fn print_edit_response(response: IpcEditResponse) {
     }
 }
 
-fn print_rules(rules: Vec<WatchlistRuleSnapshot>) {
+fn print_rules(rules: &[WatchlistRuleSnapshot]) {
     if rules.is_empty() {
         println!("no rules");
         return;
     }
-    print!("{}", format_rules_table(&rules));
+    print!("{}", format_rules_table(rules));
 }
 
 fn format_rules_table(rules: &[WatchlistRuleSnapshot]) -> String {
@@ -395,7 +394,7 @@ mod tests {
                 protocol: IpProtocol::Tcp,
             },
             display_name: name.to_string(),
-            depth: if is_group { 0 } else { 1 },
+            depth: usize::from(!is_group),
             is_group,
             download_total: 100,
             upload_total: 20,

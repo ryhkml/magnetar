@@ -87,31 +87,31 @@ impl Capture {
     fn recv_packet(&mut self) -> io::Result<Option<(usize, PacketDirection)>> {
         loop {
             let mut addr: libc::sockaddr_ll = unsafe { mem::zeroed() };
-            let mut addr_len = mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+            let mut addr_len = socklen_of::<libc::sockaddr_ll>();
             let len = unsafe {
                 libc::recvfrom(
                     self.fd.as_raw_fd(),
                     self.buffer.as_mut_ptr().cast(),
                     self.buffer.len(),
                     0,
-                    (&mut addr as *mut libc::sockaddr_ll).cast(),
-                    &mut addr_len,
+                    (&raw mut addr).cast(),
+                    &raw mut addr_len,
                 )
             };
 
-            if len < 0 {
+            let Ok(len) = usize::try_from(len) else {
                 match handle_recv_error(io::Error::last_os_error()) {
                     RecvErrorAction::Retry => continue,
                     RecvErrorAction::WouldBlock => return Ok(None),
                     RecvErrorAction::Fatal(err) => return Err(err),
                 }
-            }
+            };
 
             let Some(direction) = packet_direction(addr.sll_pkttype) else {
                 continue;
             };
 
-            return Ok(Some((len as usize, direction)));
+            return Ok(Some((len, direction)));
         }
     }
 
@@ -123,6 +123,7 @@ impl Capture {
         }
     }
 
+    #[must_use]
     pub fn raw_fd(&self) -> std::os::fd::RawFd {
         self.fd.as_raw_fd()
     }
@@ -134,14 +135,14 @@ impl Capture {
     /// `PACKET_STATISTICS` resets the counters on read, so each call reports one interval.
     fn take_drops(&self) -> u32 {
         let mut stats: libc::tpacket_stats = unsafe { mem::zeroed() };
-        let mut len = mem::size_of::<libc::tpacket_stats>() as libc::socklen_t;
+        let mut len = socklen_of::<libc::tpacket_stats>();
         let ret = unsafe {
             libc::getsockopt(
                 self.fd.as_raw_fd(),
                 libc::SOL_PACKET,
                 libc::PACKET_STATISTICS,
                 (&raw mut stats).cast(),
-                &mut len,
+                &raw mut len,
             )
         };
         if ret < 0 { 0 } else { stats.tp_drops }
@@ -177,12 +178,14 @@ pub struct CapturedPacket<'a> {
 }
 
 impl<'a> CapturedPacket<'a> {
+    #[must_use]
     pub fn parse(&self) -> Option<Packet<'a>> {
         Packet::parse(self.packet, self.direction, self.link_layer)
     }
 }
 
 impl CaptureManager {
+    #[must_use]
     pub fn new(mode: CaptureMode) -> Self {
         Self {
             mode,
@@ -255,14 +258,14 @@ impl CaptureManager {
         self.needs_reopen = true;
     }
 
+    #[must_use]
     pub fn status(&self) -> CaptureStatus {
         match (&self.capture, &self.active_interface) {
             (Some(_), Some(interface)) if !self.needs_reopen => {
                 CaptureStatus::Active(interface.clone())
             }
-            (None, Some(_)) => CaptureStatus::Reconnecting,
+            (None, Some(_)) | (Some(_), _) => CaptureStatus::Reconnecting,
             (None, None) => CaptureStatus::NoInterface,
-            (Some(_), _) => CaptureStatus::Reconnecting,
         }
     }
 
@@ -302,7 +305,7 @@ pub fn default_interface() -> io::Result<Option<String>> {
         return Ok(Some(interface));
     }
 
-    if let Some(interface) = default_route_interface()? {
+    if let Some(interface) = default_route_interface() {
         return Ok(Some(interface));
     }
 
@@ -347,17 +350,18 @@ fn local_addr_for_remote(remote: IpAddr) -> Option<IpAddr> {
         match remote {
             IpAddr::V4(v4) => {
                 let mut sa: libc::sockaddr_in = unsafe { mem::zeroed() };
-                sa.sin_family = libc::AF_INET as libc::sa_family_t;
+                sa.sin_family = family_of(libc::AF_INET);
                 sa.sin_port = 53u16.to_be();
                 sa.sin_addr.s_addr = u32::from_be_bytes(v4.octets()).to_be();
-                let len = mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+                let len = socklen_of::<libc::sockaddr_in>();
                 let ret = unsafe { libc::connect(fd, (&raw const sa).cast(), len) };
                 if ret < 0 {
                     return None;
                 }
                 let mut local: libc::sockaddr_in = unsafe { mem::zeroed() };
                 let mut local_len = len;
-                let ret = unsafe { libc::getsockname(fd, (&raw mut local).cast(), &mut local_len) };
+                let ret =
+                    unsafe { libc::getsockname(fd, (&raw mut local).cast(), &raw mut local_len) };
                 if ret < 0 {
                     return None;
                 }
@@ -370,17 +374,18 @@ fn local_addr_for_remote(remote: IpAddr) -> Option<IpAddr> {
             }
             IpAddr::V6(v6) => {
                 let mut sa: libc::sockaddr_in6 = unsafe { mem::zeroed() };
-                sa.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+                sa.sin6_family = family_of(libc::AF_INET6);
                 sa.sin6_port = 53u16.to_be();
                 sa.sin6_addr.s6_addr = v6.octets();
-                let len = mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t;
+                let len = socklen_of::<libc::sockaddr_in6>();
                 let ret = unsafe { libc::connect(fd, (&raw const sa).cast(), len) };
                 if ret < 0 {
                     return None;
                 }
                 let mut local: libc::sockaddr_in6 = unsafe { mem::zeroed() };
                 let mut local_len = len;
-                let ret = unsafe { libc::getsockname(fd, (&raw mut local).cast(), &mut local_len) };
+                let ret =
+                    unsafe { libc::getsockname(fd, (&raw mut local).cast(), &raw mut local_len) };
                 if ret < 0 {
                     return None;
                 }
@@ -400,7 +405,7 @@ fn local_addr_for_remote(remote: IpAddr) -> Option<IpAddr> {
 
 fn interface_for_ip(target: IpAddr) -> Option<String> {
     let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
-    if unsafe { libc::getifaddrs(&mut ifap) } < 0 || ifap.is_null() {
+    if unsafe { libc::getifaddrs(&raw mut ifap) } < 0 || ifap.is_null() {
         return None;
     }
 
@@ -409,7 +414,7 @@ fn interface_for_ip(target: IpAddr) -> Option<String> {
     while !cur.is_null() {
         let ifa = unsafe { &*cur };
         if !ifa.ifa_addr.is_null() && !ifa.ifa_name.is_null() {
-            let family = unsafe { (*ifa.ifa_addr).sa_family } as i32;
+            let family = i32::from(unsafe { (*ifa.ifa_addr).sa_family });
             let addr = match (family, target) {
                 (libc::AF_INET, IpAddr::V4(_)) => {
                     let sin: *const libc::sockaddr_in = ifa.ifa_addr.cast();
@@ -438,12 +443,21 @@ fn interface_for_ip(target: IpAddr) -> Option<String> {
     result
 }
 
+#[must_use]
 pub fn permission_help(binary: &str) -> String {
     format!(
         "packet capture requires Linux network capabilities.\n\
          Install the binary to a root-owned path with restricted execute access, then run:\n\
          sudo setcap cap_net_raw+ep {binary}"
     )
+}
+
+fn socklen_of<T>() -> libc::socklen_t {
+    libc::socklen_t::try_from(mem::size_of::<T>()).unwrap_or(libc::socklen_t::MAX)
+}
+
+fn family_of(family: i32) -> libc::sa_family_t {
+    libc::sa_family_t::try_from(family).unwrap_or(libc::sa_family_t::MAX)
 }
 
 fn bind_interface(fd: i32, interface: &str) -> io::Result<()> {
@@ -456,15 +470,16 @@ fn bind_interface(fd: i32, interface: &str) -> io::Result<()> {
     }
 
     let mut addr: libc::sockaddr_ll = unsafe { mem::zeroed() };
-    addr.sll_family = libc::AF_PACKET as u16;
+    addr.sll_family = family_of(libc::AF_PACKET);
     addr.sll_protocol = ETH_P_ALL.to_be();
-    addr.sll_ifindex = ifindex as i32;
+    addr.sll_ifindex = i32::try_from(ifindex)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interface index out of range"))?;
 
     let ret = unsafe {
         libc::bind(
             fd,
-            (&addr as *const libc::sockaddr_ll).cast(),
-            mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+            (&raw const addr).cast(),
+            socklen_of::<libc::sockaddr_ll>(),
         )
     };
 
@@ -475,17 +490,17 @@ fn bind_interface(fd: i32, interface: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn default_route_interface() -> io::Result<Option<String>> {
+fn default_route_interface() -> Option<String> {
     let mut candidates = Vec::new();
-    candidates.extend(ipv4_default_route_candidates()?);
-    candidates.extend(ipv6_default_route_candidates()?);
+    candidates.extend(ipv4_default_route_candidates());
+    candidates.extend(ipv6_default_route_candidates());
 
     candidates.sort_by_key(|candidate| candidate.metric);
 
-    Ok(candidates
+    candidates
         .into_iter()
         .map(|candidate| candidate.interface)
-        .find(|interface| is_usable_interface(interface)))
+        .find(|interface| is_usable_interface(interface))
 }
 
 // Read the route tables through `/proc/self/net`, never `/proc/net`.
@@ -493,20 +508,20 @@ fn default_route_interface() -> io::Result<Option<String>> {
 // /proc — including the `/proc/net` symlink — so `/proc/net/route` is ENOENT there and this
 // whole fallback would silently return no candidates.
 // `/proc/self/net` is under a PID directory and stays readable either way.
-fn ipv4_default_route_candidates() -> io::Result<Vec<RouteCandidate>> {
+fn ipv4_default_route_candidates() -> Vec<RouteCandidate> {
     let Ok(routes) = fs::read_to_string("/proc/self/net/route") else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
 
-    Ok(parse_ipv4_default_routes(&routes))
+    parse_ipv4_default_routes(&routes)
 }
 
-fn ipv6_default_route_candidates() -> io::Result<Vec<RouteCandidate>> {
+fn ipv6_default_route_candidates() -> Vec<RouteCandidate> {
     let Ok(routes) = fs::read_to_string("/proc/self/net/ipv6_route") else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
 
-    Ok(parse_ipv6_default_routes(&routes))
+    parse_ipv6_default_routes(&routes)
 }
 
 fn parse_ipv4_default_routes(routes: &str) -> Vec<RouteCandidate> {
@@ -554,7 +569,7 @@ fn parse_ipv6_default_routes(routes: &str) -> Vec<RouteCandidate> {
         };
         // Unreachable and blackhole default routes are listed with RTF_UP clear; the IPv4
         // parser already skips them and the two tables feed one shared candidate list.
-        if flags & libc::RTF_UP as u32 == 0 {
+        if flags & u32::from(libc::RTF_UP) == 0 {
             continue;
         }
 
@@ -577,9 +592,7 @@ fn is_usable_interface(interface: &str) -> bool {
     path.push(interface);
     path.push("operstate");
 
-    fs::read_to_string(path)
-        .map(|state| matches!(state.trim(), "up" | "unknown"))
-        .unwrap_or(false)
+    fs::read_to_string(path).is_ok_and(|state| matches!(state.trim(), "up" | "unknown"))
 }
 
 fn link_layer_for_interface(interface: &str) -> io::Result<LinkLayer> {

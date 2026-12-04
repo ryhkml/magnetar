@@ -1,3 +1,8 @@
+#![allow(
+    clippy::missing_errors_doc,
+    reason = "the project forbids new doc comments, so an `# Errors` section cannot be added"
+)]
+
 pub mod attribution;
 pub mod capture;
 pub mod cli;

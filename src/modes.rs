@@ -12,7 +12,7 @@ use magnetar::tracker::{FlowFilter, SortMode, WatchlistFilter};
 use magnetar::ui::{TrafficView, Ui, UiAction};
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -44,10 +44,12 @@ fn stdin_fd() -> RawFd {
 }
 
 fn redraw_timeout_ms(last_draw: Instant) -> i32 {
-    TUI_REFRESH_INTERVAL
-        .saturating_sub(last_draw.elapsed())
-        .as_millis()
-        .min(i32::MAX as u128) as i32
+    i32::try_from(
+        TUI_REFRESH_INTERVAL
+            .saturating_sub(last_draw.elapsed())
+            .as_millis(),
+    )
+    .unwrap_or(i32::MAX)
 }
 
 fn poll_fds(pfds: &mut [libc::pollfd], timeout_ms: i32) -> io::Result<bool> {
@@ -123,6 +125,10 @@ pub(crate) fn run_daemon(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "single event loop whose actions share the loop's local state"
+)]
 pub(crate) fn run_user_tui(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let mut runtime = CaptureRuntime::new(cli.interface, cli.db_path, false)?;
     let mut ui = Ui::enter()?;
@@ -255,10 +261,14 @@ pub(crate) fn run_user_tui(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-pub(crate) fn run_viewer(socket_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+#[allow(
+    clippy::too_many_lines,
+    reason = "single event loop whose actions share the loop's local state"
+)]
+pub(crate) fn run_viewer(socket_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let mut state = ViewerState::new();
     let mut ui = Ui::enter()?;
-    let mut view = state.fetch_view(&socket_path);
+    let mut view = state.fetch_view(socket_path);
     ui.draw_view(&view)?;
     let mut last_draw = Instant::now();
     let stdin = stdin_fd();
@@ -320,7 +330,7 @@ pub(crate) fn run_viewer(socket_path: PathBuf) -> Result<(), Box<dyn std::error:
                         let message = if state.watchlist_editing {
                             match ui.selected_row(&view.rows) {
                                 Some(row) => add_watchlist_label_via_ipc(
-                                    &socket_path,
+                                    socket_path,
                                     row,
                                     label,
                                     state.flow_filter.rule_direction(),
@@ -332,13 +342,13 @@ pub(crate) fn run_viewer(socket_path: PathBuf) -> Result<(), Box<dyn std::error:
                             "Daemon does not support watchlist editing".to_string()
                         };
                         ui.set_status_message(message);
-                        view = state.fetch_view(&socket_path);
+                        view = state.fetch_view(socket_path);
                         true
                     }
                     UiAction::RemoveWatchlistRule => {
                         let message = if state.watchlist_editing {
                             match ui.selected_row(&view.rows) {
-                                Some(row) => remove_watchlist_rule_via_ipc(&socket_path, row)
+                                Some(row) => remove_watchlist_rule_via_ipc(socket_path, row)
                                     .unwrap_or_else(|err| err),
                                 None => SELECTION_LOST.to_string(),
                             }
@@ -346,7 +356,7 @@ pub(crate) fn run_viewer(socket_path: PathBuf) -> Result<(), Box<dyn std::error:
                             "Daemon does not support watchlist editing".to_string()
                         };
                         ui.set_status_message(message);
-                        view = state.fetch_view(&socket_path);
+                        view = state.fetch_view(socket_path);
                         true
                     }
                     _ => unreachable!("common UI actions are handled before viewer actions"),
@@ -354,7 +364,7 @@ pub(crate) fn run_viewer(socket_path: PathBuf) -> Result<(), Box<dyn std::error:
                 if changed {
                     if reset_scroll {
                         ui.reset_scroll();
-                        view = state.fetch_view(&socket_path);
+                        view = state.fetch_view(socket_path);
                     }
                     ui.draw_view(&view)?;
                     last_draw = Instant::now();
@@ -367,7 +377,7 @@ pub(crate) fn run_viewer(socket_path: PathBuf) -> Result<(), Box<dyn std::error:
         }
 
         if last_draw.elapsed() >= TUI_REFRESH_INTERVAL {
-            view = state.fetch_view(&socket_path);
+            view = state.fetch_view(socket_path);
             ui.draw_view(&view)?;
             last_draw = Instant::now();
         }
@@ -398,22 +408,19 @@ impl ViewerState {
     }
 
     fn fetch_view(&mut self, socket_path: &Path) -> TrafficView {
-        match fetch_snapshot(socket_path) {
-            Ok(snapshot) => {
-                self.watchlist_editing = snapshot.watchlist_editing;
-                snapshot_to_view(
-                    &snapshot,
-                    self.show_hidden,
-                    self.watchlist_filter,
-                    self.flow_filter,
-                    &self.endpoint_query,
-                    self.sort_mode,
-                )
-            }
-            Err(_) => {
-                self.watchlist_editing = false;
-                unavailable_view()
-            }
+        if let Ok(snapshot) = fetch_snapshot(socket_path) {
+            self.watchlist_editing = snapshot.watchlist_editing;
+            snapshot_to_view(
+                &snapshot,
+                self.show_hidden,
+                self.watchlist_filter,
+                self.flow_filter,
+                &self.endpoint_query,
+                self.sort_mode,
+            )
+        } else {
+            self.watchlist_editing = false;
+            unavailable_view()
         }
     }
 }

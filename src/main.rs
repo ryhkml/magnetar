@@ -33,7 +33,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if is_interactive_terminal() {
         let socket_path = default_socket_path();
         match fetch_snapshot(&socket_path) {
-            Ok(_) => modes::run_viewer(socket_path),
+            Ok(_) => modes::run_viewer(&socket_path),
             Err(err) if daemon_unavailable(&err) => {
                 eprintln!("info: daemon unavailable; running capture in user TUI mode");
                 modes::run_user_tui(cli)

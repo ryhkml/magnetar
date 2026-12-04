@@ -1,7 +1,7 @@
 //! QUIC Initial packet parsing for domain attribution.
 //!
-//! A client's TLS ClientHello travels inside QUIC Initial packets, protected with keys
-//! derived from the destination connection ID, so a passive observer can read the ClientHello
+//! A client's TLS `ClientHello` travels inside QUIC Initial packets, protected with keys
+//! derived from the destination connection ID, so a passive observer can read the `ClientHello`
 //! without any session keys (RFC 9001 section 5.2).
 //! This is the only place in QUIC where a hostname is visible; 1-RTT packets stay opaque.
 //! Version 1 (RFC 9001) and version 2 (RFC 9369) are supported, since both derive their
@@ -39,7 +39,7 @@ const SAMPLE_LEN: usize = 16;
 /// The first CRYPTO frame carried by a client Initial packet.
 ///
 /// `offset` is the position of `data` in the connection's TLS handshake stream, which lets
-/// the caller reassemble a ClientHello that spans more than one Initial packet.
+/// the caller reassemble a `ClientHello` that spans more than one Initial packet.
 pub struct CryptoChunk {
     pub offset: u64,
     pub data: Vec<u8>,
@@ -49,6 +49,7 @@ pub struct CryptoChunk {
 ///
 /// Returns `None` for anything that is not a well-formed Initial packet of a supported
 /// version, so callers can keep treating the datagram as an unattributable UDP flow.
+#[must_use]
 pub fn parse_initial_crypto(packet: &[u8]) -> Option<CryptoChunk> {
     let first = *packet.first()?;
     if first & 0x80 == 0 {
@@ -176,18 +177,18 @@ fn client_initial_hkdf(salt: &[u8], dcid: &[u8]) -> Option<Hkdf<Sha256>> {
 
 fn expand_label<const N: usize>(hkdf: &Hkdf<Sha256>, label: &str) -> Option<[u8; N]> {
     let mut output = [0u8; N];
-    hkdf.expand(&hkdf_label(N, label), &mut output).ok()?;
+    hkdf.expand(&hkdf_label(N, label)?, &mut output).ok()?;
     Some(output)
 }
 
-fn hkdf_label(length: usize, label: &str) -> Vec<u8> {
+fn hkdf_label(length: usize, label: &str) -> Option<Vec<u8>> {
     let mut info = Vec::with_capacity(2 + 1 + 6 + label.len() + 1);
-    info.extend_from_slice(&(length as u16).to_be_bytes());
-    info.push((6 + label.len()) as u8);
+    info.extend_from_slice(&u16::try_from(length).ok()?.to_be_bytes());
+    info.push(u8::try_from(label.len().checked_add(6)?).ok()?);
     info.extend_from_slice(b"tls13 ");
     info.extend_from_slice(label.as_bytes());
     info.push(0);
-    info
+    Some(info)
 }
 
 /// Header protection mask: one AES block over the sample, first five bytes used.
@@ -217,7 +218,7 @@ pub(crate) fn protect_client_initial(
 
     let mut payload = vec![CRYPTO_FRAME];
     write_varint(&mut payload, crypto_offset);
-    write_varint(&mut payload, handshake.len() as u64);
+    write_varint(&mut payload, u64::try_from(handshake.len()).unwrap());
     payload.extend_from_slice(handshake);
     while payload.len() < 32 {
         payload.push(PADDING_FRAME);
@@ -234,14 +235,17 @@ pub(crate) fn protect_client_initial(
         nonce[IV_LEN - 8 + index] ^= byte;
     }
 
-    let mut header = vec![0xc0 | (packet_type << 4) | (pn_len as u8 - 1)];
+    let mut header = vec![0xc0 | (packet_type << 4) | (u8::try_from(pn_len).unwrap() - 1)];
     header.extend_from_slice(&version.to_be_bytes());
-    header.push(dcid.len() as u8);
+    header.push(u8::try_from(dcid.len()).unwrap());
     header.extend_from_slice(dcid);
     header.push(0);
     write_varint(&mut header, 0);
     // The payload length counts the packet number and the ciphertext.
-    write_varint(&mut header, (pn_len + payload.len() + 16) as u64);
+    write_varint(
+        &mut header,
+        u64::try_from(pn_len + payload.len() + 16).unwrap(),
+    );
     header.extend_from_slice(&packet_number.to_be_bytes()[4..]);
 
     let cipher = Aes128Gcm::new_from_slice(&key).unwrap();
@@ -271,11 +275,11 @@ pub(crate) fn protect_client_initial(
 #[cfg(test)]
 fn write_varint(buffer: &mut Vec<u8>, value: u64) {
     if value < 64 {
-        buffer.push(value as u8);
+        buffer.push(u8::try_from(value).unwrap());
     } else if value < 16_384 {
-        buffer.extend_from_slice(&((value as u16) | 0x4000).to_be_bytes());
+        buffer.extend_from_slice(&(u16::try_from(value).unwrap() | 0x4000).to_be_bytes());
     } else if value < 1_073_741_824 {
-        buffer.extend_from_slice(&((value as u32) | 0x8000_0000).to_be_bytes());
+        buffer.extend_from_slice(&(u32::try_from(value).unwrap() | 0x8000_0000).to_be_bytes());
     } else {
         buffer.extend_from_slice(&(value | 0xc000_0000_0000_0000).to_be_bytes());
     }
