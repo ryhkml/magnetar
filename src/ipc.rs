@@ -325,14 +325,15 @@ mod tests {
         let (mut client, mut server) = UnixStream::pair().unwrap();
         server.set_read_timeout(Some(IPC_READ_TIMEOUT)).unwrap();
         client.write_all(&vec![b'a'; 5 * 1024]).unwrap();
+        let err = read_request(&mut server).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         drop(client);
-        assert!(read_request(&mut server).is_err());
 
         let (client, mut server) = UnixStream::pair().unwrap();
         server.set_read_timeout(Some(IPC_READ_TIMEOUT)).unwrap();
         let writer = std::thread::spawn(move || {
             let mut client = client;
-            for _ in 0..20 {
+            for _ in 0..100 {
                 if client.write_all(b"{").is_err() {
                     break;
                 }
@@ -342,7 +343,8 @@ mod tests {
         let start = std::time::Instant::now();
         let result = read_request(&mut server);
         assert!(result.is_err());
-        assert!(start.elapsed() < Duration::from_millis(250));
+        assert!(start.elapsed() < Duration::from_millis(150));
+        drop(server);
         let _ = writer.join();
     }
 }

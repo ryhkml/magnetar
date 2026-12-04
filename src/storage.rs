@@ -28,7 +28,7 @@ impl Storage {
     pub fn open(path: Option<PathBuf>) -> rusqlite::Result<Self> {
         // The default (standalone) path holds sensitive browsing history and must stay
         // owner-only. An explicit `--db` path is the daemon's group-shared store, governed
-        // by systemd (0770 state dir, UMask=0007), so leave its permissions untouched.
+        // by systemd (0750 state dir, UMask=0027), so leave its permissions untouched.
         let (path, private) = match path {
             Some(path) => (path, false),
             None => (default_db_path()?, true),
@@ -47,8 +47,9 @@ impl Storage {
         }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        // The daemon DB is group-writable; a direct `watchlist --db` CLI invocation can
-        // contend with the daemon's 1 s flush. Wait instead of failing immediately on lock.
+        // The daemon DB is shared with the daemon user; a direct `watchlist --db` CLI
+        // invocation can contend with the daemon's 1 s flush. Wait instead of failing
+        // immediately on lock.
         conn.busy_timeout(Duration::from_secs(5))?;
 
         let reports_dir = path
