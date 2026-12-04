@@ -12,7 +12,6 @@ use magnetar::watchlist::{
     Label, RuleDirection, RuleTarget, WatchlistEngine, WatchlistRuleSnapshot, parse_protocol,
     parse_target,
 };
-use std::fmt::Write as _;
 use std::io;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -358,25 +357,22 @@ fn print_rules(rules: Vec<WatchlistRuleSnapshot>) {
 }
 
 fn format_rules_table(rules: &[WatchlistRuleSnapshot]) -> String {
-    let mut table = String::new();
-    let _ = writeln!(
-        table,
-        "{:>4}  {:<14}  {:<40}  {:<8}  {:<5}  DIR",
+    std::iter::once(format!(
+        "{:>4}  {:<14}  {:<40}  {:<8}  {:<5}  DIR\n",
         "ID", "KIND", "TARGET", "LABEL", "PROTO"
-    );
-    for rule in rules {
-        let _ = writeln!(
-            table,
-            "{:>4}  {:<14}  {:<40}  {:<8}  {:<5}  {}",
+    ))
+    .chain(rules.iter().map(|rule| {
+        format!(
+            "{:>4}  {:<14}  {:<40}  {:<8}  {:<5}  {}\n",
             rule.id.get(),
             rule.target_kind,
             rule.target_value,
             rule.label.map_or("-", Label::as_str),
             rule.protocol.as_deref().unwrap_or("-"),
             rule.direction.map_or("-", RuleDirection::as_str),
-        );
-    }
-    table
+        )
+    }))
+    .collect()
 }
 
 #[cfg(test)]
