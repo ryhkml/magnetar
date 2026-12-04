@@ -163,16 +163,25 @@ remove_user_data() {
 		return 0
 	fi
 
-	local data_dir
+	local data_dir="$home_dir/.local/share/magnetar"
 	if [[ -n "${XDG_DATA_HOME:-}" && "$TARGET_USER" == "${USER:-}" ]]; then
-		data_dir="$XDG_DATA_HOME/magnetar"
-	else
-		data_dir="$home_dir/.local/share/magnetar"
+		# Stricter than the Rust side: rm -rf must never leave the home directory.
+		if [[ "$XDG_DATA_HOME" == "$home_dir/"* && ! "$XDG_DATA_HOME" =~ (^|/)\.\.(/|$) ]]; then
+			data_dir="$XDG_DATA_HOME/magnetar"
+		else
+			log "warning: ignoring XDG_DATA_HOME outside $home_dir: $XDG_DATA_HOME"
+		fi
 	fi
+
+	[[ "$data_dir" == "$home_dir/"*/magnetar ]] || die "refusing to rm: $data_dir"
 
 	if [[ -e "$data_dir" ]]; then
 		log "Removing user data: $data_dir"
-		soft sudo rm -rf -- "$data_dir"
+		if ((EUID != 0)) && [[ "$TARGET_USER" == "${USER:-}" ]]; then
+			soft rm -rf -- "$data_dir"
+		else
+			soft sudo rm -rf -- "$data_dir"
+		fi
 	fi
 }
 

@@ -12,6 +12,7 @@ use magnetar::watchlist::{
     Label, RuleDirection, RuleTarget, WatchlistEngine, WatchlistRuleSnapshot, parse_protocol,
     parse_target,
 };
+use std::fmt::Write as _;
 use std::io;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
@@ -353,20 +354,29 @@ fn print_rules(rules: Vec<WatchlistRuleSnapshot>) {
         println!("no rules");
         return;
     }
-    println!(
-        "{:>4}  {:<14}  {:<40}  {:<8}  PROTO",
-        "ID", "KIND", "TARGET", "LABEL"
+    print!("{}", format_rules_table(&rules));
+}
+
+fn format_rules_table(rules: &[WatchlistRuleSnapshot]) -> String {
+    let mut table = String::new();
+    let _ = writeln!(
+        table,
+        "{:>4}  {:<14}  {:<40}  {:<8}  {:<5}  DIR",
+        "ID", "KIND", "TARGET", "LABEL", "PROTO"
     );
     for rule in rules {
-        println!(
-            "{:>4}  {:<14}  {:<40}  {:<8}  {}",
+        let _ = writeln!(
+            table,
+            "{:>4}  {:<14}  {:<40}  {:<8}  {:<5}  {}",
             rule.id.get(),
             rule.target_kind,
             rule.target_value,
-            rule.label.map(Label::as_str).unwrap_or("-"),
+            rule.label.map_or("-", Label::as_str),
             rule.protocol.as_deref().unwrap_or("-"),
+            rule.direction.map_or("-", RuleDirection::as_str),
         );
     }
+    table
 }
 
 #[cfg(test)]
@@ -435,5 +445,31 @@ mod tests {
             watchlist_target_for_row(&row(EndpointKind::Dns, "dns_traffic", false)).unwrap_err(),
             "DNS traffic rows cannot be labeled"
         );
+    }
+
+    #[test]
+    fn format_rules_table_displays_direction_column() {
+        let table = format_rules_table(&[
+            WatchlistRuleSnapshot {
+                id: NonZeroU32::new(1).unwrap(),
+                target_kind: "exact_domain".to_string(),
+                target_value: "example.com".to_string(),
+                label: Some(Label::Watched),
+                protocol: Some("tcp".to_string()),
+                direction: Some(RuleDirection::In),
+            },
+            WatchlistRuleSnapshot {
+                id: NonZeroU32::new(2).unwrap(),
+                target_kind: "exact_domain".to_string(),
+                target_value: "example.com".to_string(),
+                label: Some(Label::Trusted),
+                protocol: None,
+                direction: Some(RuleDirection::Out),
+            },
+        ]);
+
+        assert!(table.contains("DIR"));
+        assert!(table.contains("tcp    in"));
+        assert!(table.contains("-      out"));
     }
 }
