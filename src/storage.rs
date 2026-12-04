@@ -608,6 +608,17 @@ impl Storage {
     }
 
     fn migrate_watchlist_unique_index(&self) -> rusqlite::Result<()> {
+        let index_exists: bool = self.conn.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM sqlite_master
+                WHERE type = 'index' AND name = 'idx_watchlist_rules_unique'
+            )",
+            [],
+            |row| row.get(0),
+        )?;
+        if index_exists {
+            return Ok(());
+        }
         let tx = self.conn.unchecked_transaction()?;
         tx.execute_batch(
             "DELETE FROM watchlist_rules
@@ -1758,6 +1769,27 @@ mod tests {
 
         storage.migrate().unwrap();
         assert_eq!(storage.list_watchlist_rules().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn migrate_succeeds_on_read_only_connection_once_schema_is_current() {
+        let dir = temp_reports_dir("migrate-read-only");
+        let db_path = dir.join("magnetar.db");
+        let writable = Storage {
+            conn: Connection::open(&db_path).unwrap(),
+            private: false,
+            reports_dir: dir.join("reports"),
+        };
+        writable.migrate().unwrap();
+
+        let read_only = Storage {
+            conn: Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap(),
+            private: false,
+            reports_dir: dir.join("reports"),
+        };
+
+        read_only.migrate().unwrap();
     }
 
     #[test]
