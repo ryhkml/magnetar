@@ -160,10 +160,21 @@ impl Storage {
             }
 
             let markdown = self.monthly_report_markdown(&month)?;
-            fs::write(&path, markdown)
-                .map_err(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))?;
-            if self.private {
-                set_owner_only(&path, 0o600)?;
+            let tmp_path = self
+                .reports_dir
+                .join(format!(".{month}.md.tmp.{}", std::process::id()));
+            let written = fs::write(&tmp_path, markdown)
+                .map_err(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))
+                .and_then(|()| {
+                    if self.private {
+                        set_owner_only(&tmp_path, 0o600)?;
+                    }
+                    fs::rename(&tmp_path, &path)
+                        .map_err(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))
+                });
+            if let Err(err) = written {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
             }
             generated.push(path);
         }
@@ -202,7 +213,7 @@ impl Storage {
         Ok(months)
     }
 
-    fn current_month(&self) -> rusqlite::Result<String> {
+    pub fn current_month(&self) -> rusqlite::Result<String> {
         self.conn
             .query_row("SELECT strftime('%Y-%m', 'now', 'localtime')", [], |row| {
                 row.get(0)
@@ -1443,6 +1454,45 @@ mod tests {
         assert!(report.contains("example.com"));
         assert!(report.contains("125.0 KB"));
         assert!(report.contains("250.0 KB"));
+    }
+
+    #[test]
+    fn generate_monthly_reports_writes_atomically_without_leaving_temp_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let reports_dir = temp_reports_dir("report-atomic");
+        let storage = Storage {
+            conn: Connection::open_in_memory().unwrap(),
+            private: true,
+            reports_dir: reports_dir.clone(),
+        };
+        storage.migrate().unwrap();
+        storage
+            .conn
+            .execute(
+                "INSERT INTO traffic_buckets (
+                    bucket_start, endpoint_kind, endpoint, attribution_source, protocol,
+                    download_bytes, upload_bytes, first_seen, last_seen
+                ) VALUES (?1, 'domain', 'example.com', 'tls_sni', 'tcp', 125000, 250000, ?1, ?1)",
+                params![1_704_067_200i64],
+            )
+            .unwrap();
+
+        let generated = storage.generate_monthly_reports().unwrap();
+        assert_eq!(generated.len(), 1);
+        let report = fs::read_to_string(&generated[0]).unwrap();
+        assert!(report.contains("# Magnetar Monthly Usage - 2024-01"));
+        assert!(report.contains("## Grouped Traffic Detail"));
+        assert!(report.contains("example.com"));
+        let mode = fs::metadata(&generated[0]).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        let leftovers: Vec<_> = fs::read_dir(&reports_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp files left: {leftovers:?}");
     }
 
     #[test]

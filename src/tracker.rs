@@ -330,6 +330,13 @@ impl Tracker {
         self.record_metadata(packet, &endpoint, wall_time);
     }
 
+    pub fn reset_for_month(&mut self, snapshots: Vec<TrafficSnapshot>) {
+        self.counters.clear();
+        self.rate_counters.clear();
+        self.metadata_events.clear();
+        self.restore(snapshots);
+    }
+
     pub fn restore(&mut self, snapshots: Vec<TrafficSnapshot>) {
         for snapshot in snapshots {
             let endpoint = snapshot.endpoint;
@@ -1226,6 +1233,45 @@ mod tests {
     use std::num::NonZeroU32;
     use std::sync::Arc;
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn reset_for_month_clears_previous_month_counters_and_restores_new_snapshots() {
+        let mut tracker = Tracker::new(false);
+        let old_endpoint = Endpoint {
+            kind: EndpointKind::Domain,
+            name: "old.example.com".to_string(),
+            source: AttributionSource::TlsSni,
+            protocol: IpProtocol::Tcp,
+        };
+        let new_endpoint = Endpoint {
+            kind: EndpointKind::Domain,
+            name: "new.example.com".to_string(),
+            source: AttributionSource::TlsSni,
+            protocol: IpProtocol::Tcp,
+        };
+        tracker.restore(vec![TrafficSnapshot {
+            endpoint: old_endpoint,
+            download_delta: 500,
+            upload_delta: 100,
+            first_seen: UNIX_EPOCH + Duration::from_secs(60),
+            last_seen: UNIX_EPOCH + Duration::from_secs(60),
+        }]);
+
+        tracker.reset_for_month(vec![TrafficSnapshot {
+            endpoint: new_endpoint,
+            download_delta: 40,
+            upload_delta: 10,
+            first_seen: UNIX_EPOCH + Duration::from_secs(120),
+            last_seen: UNIX_EPOCH + Duration::from_secs(120),
+        }]);
+
+        let rows = tracker.rows(Instant::now());
+        assert!(!rows.iter().any(|r| r.display_name == "old.example.com"));
+        assert!(
+            rows.iter()
+                .any(|r| r.display_name == "new.example.com" && r.download_total == 40)
+        );
+    }
 
     fn watchlist_rule(id: u32, target: RuleTarget, label: Label) -> Rule {
         Rule {

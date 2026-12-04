@@ -20,6 +20,8 @@ pub(crate) struct CaptureRuntime {
     last_interface_refresh: Instant,
     last_flush: Instant,
     last_prune: Instant,
+    active_month: String,
+    maintenance_pending: bool,
 }
 
 impl CaptureRuntime {
@@ -35,6 +37,7 @@ impl CaptureRuntime {
         refresh_capture(&mut capture)?;
         let storage = Storage::open(db_path)?;
         storage.run_maintenance()?;
+        let active_month = storage.current_month()?;
         let watchlist = Arc::new(WatchlistEngine::from_rules(storage.list_watchlist_rules()?));
         let mut tracker = Tracker::with_watchlist(show_hidden, watchlist);
         tracker.restore(storage.load_current_month()?);
@@ -46,6 +49,8 @@ impl CaptureRuntime {
             last_interface_refresh: Instant::now(),
             last_flush: Instant::now(),
             last_prune: Instant::now(),
+            active_month,
+            maintenance_pending: false,
         })
     }
 
@@ -57,7 +62,7 @@ impl CaptureRuntime {
 
         if self.last_flush.elapsed() >= DB_FLUSH_INTERVAL {
             match self.flush() {
-                Ok(()) => {}
+                Ok(()) => self.roll_over_month_if_needed()?,
                 // Lock contention (e.g. a concurrent `watchlist --db`) is transient: the
                 // flush rolls back without touching flushed markers, so unflushed deltas
                 // survive and the next tick retries. Don't take the daemon down for it.
@@ -74,19 +79,48 @@ impl CaptureRuntime {
 
         self.capture.log_dropped_packets(Instant::now());
 
-        if self.last_prune.elapsed() >= REPORT_AND_PRUNE_INTERVAL {
-            if let Err(err) = self.storage.generate_monthly_reports() {
-                eprintln!("warn: failed to generate monthly reports: {err}");
-                return Err(err.into());
-            }
-            if let Err(err) = self.storage.prune() {
-                eprintln!("warn: failed to prune storage: {err}");
-                return Err(err.into());
-            }
-            self.last_prune = Instant::now();
+        if self.maintenance_pending || self.last_prune.elapsed() >= REPORT_AND_PRUNE_INTERVAL {
+            self.run_maintenance()?;
         }
 
         Ok(())
+    }
+
+    fn roll_over_month_if_needed(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        let month = self.storage.current_month()?;
+        if month == self.active_month {
+            return Ok(());
+        }
+        let snapshots = match self.storage.load_current_month() {
+            Ok(snapshots) => snapshots,
+            Err(err) if is_transient_sqlite_error(&err) => {
+                eprintln!("warn: month rollover deferred (database busy): {err}");
+                return Ok(());
+            }
+            Err(err) => return Err(err.into()),
+        };
+        self.tracker.reset_for_month(snapshots);
+        self.active_month = month;
+        self.run_maintenance()
+    }
+
+    fn run_maintenance(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        match self.storage.run_maintenance() {
+            Ok(()) => {
+                self.last_prune = Instant::now();
+                self.maintenance_pending = false;
+                Ok(())
+            }
+            Err(err) if is_transient_sqlite_error(&err) => {
+                eprintln!("warn: storage maintenance deferred (database busy): {err}");
+                self.maintenance_pending = true;
+                Ok(())
+            }
+            Err(err) => {
+                eprintln!("warn: failed to run storage maintenance: {err}");
+                Err(err.into())
+            }
+        }
     }
 
     pub fn drain_packets(&mut self) -> io::Result<bool> {
