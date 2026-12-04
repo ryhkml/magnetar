@@ -84,7 +84,7 @@ impl Capture {
         })
     }
 
-    pub fn next_packet(&mut self) -> io::Result<Option<CapturedPacket<'_>>> {
+    fn recv_packet(&mut self) -> io::Result<Option<(usize, PacketDirection)>> {
         loop {
             let mut addr: libc::sockaddr_ll = unsafe { mem::zeroed() };
             let mut addr_len = mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
@@ -100,22 +100,26 @@ impl Capture {
             };
 
             if len < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::WouldBlock {
-                    return Ok(None);
+                match handle_recv_error(io::Error::last_os_error()) {
+                    RecvErrorAction::Retry => continue,
+                    RecvErrorAction::WouldBlock => return Ok(None),
+                    RecvErrorAction::Fatal(err) => return Err(err),
                 }
-                return Err(err);
             }
 
             let Some(direction) = packet_direction(addr.sll_pkttype) else {
                 continue;
             };
 
-            return Ok(Some(CapturedPacket {
-                packet: &self.buffer[..len as usize],
-                direction,
-                link_layer: self.link_layer,
-            }));
+            return Ok(Some((len as usize, direction)));
+        }
+    }
+
+    fn packet(&self, len: usize, direction: PacketDirection) -> CapturedPacket<'_> {
+        CapturedPacket {
+            packet: &self.buffer[..len],
+            direction,
+            link_layer: self.link_layer,
         }
     }
 
@@ -141,6 +145,20 @@ impl Capture {
             )
         };
         if ret < 0 { 0 } else { stats.tp_drops }
+    }
+}
+
+enum RecvErrorAction {
+    Retry,
+    WouldBlock,
+    Fatal(io::Error),
+}
+
+fn handle_recv_error(err: io::Error) -> RecvErrorAction {
+    match err.kind() {
+        io::ErrorKind::Interrupted => RecvErrorAction::Retry,
+        io::ErrorKind::WouldBlock => RecvErrorAction::WouldBlock,
+        _ => RecvErrorAction::Fatal(err),
     }
 }
 
@@ -218,14 +236,23 @@ impl CaptureManager {
             return Ok(None);
         };
 
-        match capture.next_packet() {
-            Ok(packet) => Ok(packet),
+        match capture.recv_packet() {
+            Ok(Some((len, direction))) => Ok(self
+                .capture
+                .as_ref()
+                .map(|capture| capture.packet(len, direction))),
+            Ok(None) => Ok(None),
             Err(err) if is_recoverable_capture_error(&err) => {
-                self.needs_reopen = true;
+                self.mark_recoverable_error();
                 Ok(None)
             }
             Err(err) => Err(err),
         }
+    }
+
+    fn mark_recoverable_error(&mut self) {
+        self.capture = None;
+        self.needs_reopen = true;
     }
 
     pub fn status(&self) -> CaptureStatus {
@@ -582,6 +609,32 @@ struct RouteCandidate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recv_error_retries_on_eintr_and_stops_on_would_block() {
+        assert!(matches!(
+            handle_recv_error(io::Error::from(io::ErrorKind::Interrupted)),
+            RecvErrorAction::Retry
+        ));
+        assert!(matches!(
+            handle_recv_error(io::Error::from(io::ErrorKind::WouldBlock)),
+            RecvErrorAction::WouldBlock
+        ));
+        assert!(matches!(
+            handle_recv_error(io::Error::from_raw_os_error(libc::ENETDOWN)),
+            RecvErrorAction::Fatal(_)
+        ));
+    }
+
+    #[test]
+    fn recoverable_error_drops_capture_handle_so_poll_does_not_spin() {
+        let mut manager = CaptureManager::new(CaptureMode::Fixed("eth0".to_string()));
+        manager.active_interface = Some("eth0".to_string());
+        manager.mark_recoverable_error();
+
+        assert!(manager.raw_fd().is_none());
+        assert_eq!(manager.status(), CaptureStatus::Reconnecting);
+    }
 
     #[test]
     fn ipv4_route_candidates_parse_default_routes_by_metric() {

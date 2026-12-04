@@ -85,7 +85,7 @@ pub(crate) fn run_daemon(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 revents: 0,
             },
         ];
-        let nfds: libc::nfds_t = if let Some(fd) = runtime.capture_fd() {
+        let nfds: usize = if let Some(fd) = runtime.capture_fd() {
             pfds[1].fd = fd;
             2
         } else {
@@ -93,13 +93,8 @@ pub(crate) fn run_daemon(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         };
 
         let timeout_ms = runtime.next_poll_timeout_ms();
-        let ret = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
-        if ret < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err.into());
+        if !poll_fds(&mut pfds[..nfds], timeout_ms)? {
+            continue;
         }
 
         if pfds[0].revents & libc::POLLIN != 0 {
