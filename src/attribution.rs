@@ -121,20 +121,22 @@ impl Attributor {
 
         let connection_key = packet.connection_key();
 
-        if let Some(host) = parse_http_host(packet.payload) {
-            let endpoint = attributed_endpoint(host, AttributionSource::HttpHost, packet);
-            if let Some(key) = connection_key {
-                self.remember_connection(key, endpoint.clone(), now);
+        if packet.protocol == IpProtocol::Tcp && packet.direction == TrafficDirection::Upload {
+            if let Some(host) = parse_http_host(packet.payload) {
+                let endpoint = attributed_endpoint(host, AttributionSource::HttpHost, packet);
+                if let Some(key) = connection_key {
+                    self.remember_connection(key, endpoint.clone(), now);
+                }
+                return endpoint;
             }
-            return endpoint;
-        }
 
-        if let Some(sni) = parse_tls_sni(packet.payload) {
-            let endpoint = attributed_endpoint(sni, AttributionSource::TlsSni, packet);
-            if let Some(key) = connection_key {
-                self.remember_connection(key, endpoint.clone(), now);
+            if let Some(sni) = parse_tls_sni(packet.payload) {
+                let endpoint = attributed_endpoint(sni, AttributionSource::TlsSni, packet);
+                if let Some(key) = connection_key {
+                    self.remember_connection(key, endpoint.clone(), now);
+                }
+                return endpoint;
             }
-            return endpoint;
         }
 
         if let Some(key) = connection_key.clone()
@@ -222,7 +224,7 @@ impl Attributor {
         }
         entry.data.extend_from_slice(&chunk.data);
 
-        let host = parse_quic_client_hello(&entry.data)?;
+        let host = parse_client_hello_message(&entry.data)?;
         let endpoint = attributed_endpoint(host, AttributionSource::TlsSni, packet);
         self.quic_crypto.remove(&key);
         self.remember_connection(key, endpoint.clone(), now);
@@ -506,23 +508,21 @@ pub fn http_header_block(payload: &[u8]) -> &[u8] {
 }
 
 pub fn parse_tls_sni(payload: &[u8]) -> Option<String> {
-    if payload.len() < 5 || payload[0] != 22 {
+    let header = payload.get(..5)?;
+    if header[0] != 22 {
         return None;
     }
 
-    let record_len = usize::from(u16::from_be_bytes([payload[3], payload[4]]));
-    if payload.len() < 5 + record_len || payload[5] != 1 {
-        return None;
-    }
-
-    parse_client_hello_body(&payload[9..])
+    let record_len = usize::from(u16::from_be_bytes([header[3], header[4]]));
+    parse_client_hello_message(payload.get(5..5usize.checked_add(record_len)?)?)
 }
 
-/// Read the SNI from the TLS handshake stream of a QUIC CRYPTO frame.
+/// Read the SNI from a TLS `ClientHello` handshake message, as carried in a TLS record or a QUIC
+/// CRYPTO frame.
 ///
-/// QUIC drops the TLS record layer, so the stream starts with the ClientHello handshake
-/// message itself (RFC 9001 section 4.1.1).
-fn parse_quic_client_hello(crypto: &[u8]) -> Option<String> {
+/// QUIC drops the TLS record layer, so its stream starts with the handshake message itself
+/// (RFC 9001 section 4.1.1).
+fn parse_client_hello_message(crypto: &[u8]) -> Option<String> {
     if crypto.first() != Some(&1) {
         return None;
     }
@@ -530,7 +530,7 @@ fn parse_quic_client_hello(crypto: &[u8]) -> Option<String> {
         | (usize::from(*crypto.get(2)?) << 8)
         | usize::from(*crypto.get(3)?);
 
-    parse_client_hello_body(crypto.get(4..4 + body_len)?)
+    parse_client_hello_body(crypto.get(4..4usize.checked_add(body_len)?)?)
 }
 
 /// Parse a ClientHello body, positioned after the handshake type and length.
@@ -1052,6 +1052,64 @@ mod tests {
 
         assert_eq!(endpoint.kind, EndpointKind::Ip);
         assert_eq!(endpoint.source, AttributionSource::RawIp);
+    }
+
+    #[test]
+    fn parse_tls_sni_rejects_short_and_truncated_records_without_panicking() {
+        assert_eq!(parse_tls_sni(&[22, 3, 1, 0, 0]), None);
+        assert_eq!(parse_tls_sni(&[22, 3, 1, 0, 1, 1]), None);
+        assert_eq!(parse_tls_sni(&[22, 3, 1, 0, 3, 1, 0, 0]), None);
+        assert_eq!(parse_tls_sni(&[22, 3, 1, 0, 4, 1, 0, 0, 50]), None);
+    }
+
+    #[test]
+    fn parse_tls_sni_ignores_trailing_bytes_past_record_length() {
+        let mut record = tls_client_hello("first.example.com");
+        let extra = tls_client_hello("second.example.com");
+        record.extend_from_slice(&extra);
+        assert_eq!(parse_tls_sni(&record).as_deref(), Some("first.example.com"));
+
+        let mut short_record = vec![22, 3, 1, 0, 4, 1, 0, 0, 0];
+        short_record.extend_from_slice(&extra[9..]);
+        assert_eq!(parse_tls_sni(&short_record), None);
+    }
+
+    #[test]
+    fn download_packets_cannot_spoof_http_or_tls_attribution() {
+        let mut attributor = Attributor::default();
+        let now = Instant::now();
+        let real_hello = tls_client_hello("real.example.com");
+        let initial = tcp_packet(&real_hello, TrafficDirection::Upload);
+        assert_eq!(attributor.attribute(&initial, now).name, "real.example.com");
+
+        let spoof_http = tcp_packet(
+            b"GET / HTTP/1.1\r\nHost: trusted.example\r\n\r\n",
+            TrafficDirection::Download,
+        );
+        assert_eq!(
+            attributor
+                .attribute(&spoof_http, now + Duration::from_secs(1))
+                .name,
+            "real.example.com"
+        );
+
+        let spoof_hello = tls_client_hello("spoof.example");
+        let spoof_tls = tcp_packet(&spoof_hello, TrafficDirection::Download);
+        assert_eq!(
+            attributor
+                .attribute(&spoof_tls, now + Duration::from_secs(2))
+                .name,
+            "real.example.com"
+        );
+
+        let udp_hello = tls_client_hello("udp.example");
+        let udp_spoof = udp_packet(&udp_hello, TrafficDirection::Upload);
+        assert_eq!(
+            attributor
+                .attribute(&udp_spoof, now + Duration::from_secs(3))
+                .source,
+            AttributionSource::RawIp
+        );
     }
 
     fn udp_packet(payload: &[u8], direction: TrafficDirection) -> Packet<'_> {
