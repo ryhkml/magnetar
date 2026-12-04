@@ -27,6 +27,6 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo clippy --all-targets --locked -- -D warnings -W clippy::pedantic -W unreachable_pub
       - run: cargo test --locked
       - run: cargo build --release --locked
