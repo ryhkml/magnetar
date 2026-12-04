@@ -34,7 +34,7 @@ Tests live beside implementation in `#[cfg(test)]` modules.
 cargo build --release                       # Build the optimized installable binary in target/release/.
 cargo test                                  # Run unit tests, including parser, grouping, storage, and metadata tests.
 cargo fmt --check                           # Check rustfmt formatting without modifying files.
-cargo clippy --all-targets -- -D warnings   # Run Clippy for all targets and fail on warnings.
+cargo clippy --all-targets -- -D warnings -W clippy::pedantic -W unreachable_pub
 ./scripts/install.sh                        # Build, install/update /usr/bin/magnetar for user-run tracing.
 ./scripts/install.sh --daemon               # Build, install/update the binary, and enable/start the daemon.
 ./scripts/install.sh --daemon --reset       # Reset daemon history, reports, and SQLite data before starting fresh.
@@ -53,19 +53,19 @@ Common pitfalls:
 
 - **`if let` guards in match arms** (feature gate `if_let_guard`) — nightly-only on `rustc < 1.94`. Rewrite as a plain match guard with a nested `if let` inside the arm body:
 
-  ```rust
-  // BAD — fails on stable rustc < 1.94 with E0658
-  match key {
-      KeyCode::Char(c) if cond && let Some(x) = find(c) => { … }
-  }
+    ```rust
+    // BAD — fails on stable rustc < 1.94 with E0658
+    match key {
+        KeyCode::Char(c) if cond && let Some(x) = find(c) => { … }
+    }
 
-  // GOOD — works on every supported rustc
-  match key {
-      KeyCode::Char(c) if cond => {
-          if let Some(x) = find(c) { … }
-      }
-  }
-  ```
+    // GOOD — works on every supported rustc
+    match key {
+        KeyCode::Char(c) if cond => {
+            if let Some(x) = find(c) { … }
+        }
+    }
+    ```
 
 - `let_chains` in `if`/`while` (`&& let Some(_) = …`) **is** stable as of Rust 1.88 — OK to use.
 - Custom `#![feature(...)]` attributes — never.
@@ -74,15 +74,29 @@ Verify with `cargo build` (not `cargo +nightly build`) before handoff.
 
 ## Engineering Principles
 
-- **DRY**: Reuse helpers in `src/dns.rs` and `src/format.rs` instead of reimplementing parsing or display logic. If the same byte walk appears in `packet.rs` and `attribution.rs`, extract a shared helper rather than copy-paste.
-- **KISS (Keep It Simple)**: Prefer stdlib and existing deps (`ratatui`, `rusqlite`, `clap`) over new abstractions. A struct with three fields beats a trait with one impl. Plain functions beat builders for internal call sites.
-- **YAGNI (You Aren't Gonna Need It)**: No config flags, feature toggles, or generic parameters for hypothetical backends. `cap_net_admin` and alternative capture engines stay out until a real consumer lands.
-- **No Laziness — Find Root Causes**: When a parser test fails, fix the byte-level logic, not the fixture. When the TUI flickers, locate the redraw trigger; don't paper over it by widening `tick_rate`. When SQLite contends, identify the writer; don't just retry.
-- **Minimal Impact — Touch Only Needed**: Match the diff to the request. A bug fix in `tracker.rs` shouldn't reformat `ui.rs` or shuffle module boundaries. Don't agonize over every adjacent line either — if a rename, import move, or one-line cleanup is required for the change to compile cleanly, just do it. Surface unrelated issues as follow-ups; don't silently fold them in.
+Every crate change follows **Parse, Don't Validate** and **NO SLOP** (NS01–NS12):
 
-## Testing Guidelines
+- **Parse, Don't Validate (NS01 — Types carry the meaning)**: Parse untrusted inputs (packet bytes, DNS labels, IPC messages, CLI arguments, SQLite rows) into narrow domain types at the boundary so invalid states are unrepresentable. Pass the parsed type inward instead of re-validating raw strings or byte slices.
+- **Never Panic on Input (NS02)**: Release builds enable `overflow-checks = true` and `panic = "abort"`, so any panic kills the daemon or TUI. Never use `unwrap()`, `expect()`, unchecked indexing, or unchecked arithmetic on network bytes, IPC payloads, CLI input, or database rows; use `.get()`, `checked_*`, or `saturating_*`.
+- **Typed Errors, Never Swallowed (NS03)**: Propagate failures through explicit error types. Never discard errors with `let _ =` or fallback defaults where failure loses data or hides corruption.
+- **Ownership Is Designed, Not Appeased (NS04)**: Never change code solely to satisfy the borrow checker. Do not add `.clone()`, `.to_vec()`, `.to_owned()`, `Rc`/`Arc`, `RefCell`/`Cell`, `Box`, integer indices replacing references, artificial struct/function splits, extra lifetimes, or `unsafe` just to make code compile; fix the ownership model and data flow instead.
+- **Isolate `unsafe` (NS05)**: Keep `unsafe` confined to explicit FFI boundaries (`src/capture.rs`, `src/modes.rs`) and document every invariant. Keep parsing, tracking, storage, and UI safe Rust.
+- **Pure Core, Effects at the Edge (NS06)**: Keep packet parsing, attribution, watchlist matching, grouping, and formatting pure and deterministic; keep sockets, SQLite I/O, filesystem writes, clocks, and terminal I/O at the edges.
+- **DRY, KISS, YAGNI, and Structure (NS07–NS10)**: Reuse helpers (`src/dns.rs`, `src/format.rs`, `src/tracker.rs`) before writing new ones. Prefer stdlib and existing dependencies (`ratatui`, `rusqlite`) over new crates, feature toggles, or single-impl traits. Preserve module boundaries and keep diffs surgical.
+- **Root Causes (NS11)**: Fix byte-level parser bugs, redraw triggers, and SQLite writers at their source rather than patching tests or papering over symptoms.
 
-Add focused unit tests near the changed code. Parser changes should use explicit byte fixtures or input strings. Storage changes should prefer in-memory SQLite. For UI state changes, test the app or row-building layer where possible. Run `cargo test`, `cargo fmt --check`, and `cargo clippy --all-targets -- -D warnings` before handoff.
+## Testing Guidelines & Pre-Handoff Gate (NS12)
+
+Add focused unit tests near the changed code: explicit byte fixtures for parsers, in-memory SQLite for storage, and app/row-layer tests for UI state. Every `#[allow(...)]` or `#[expect(...)]` must state its `reason = "..."`; never add a blanket `#![allow(clippy::pedantic)]`.
+
+End every code change with these checks passing on stable `rustc`:
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings -W clippy::pedantic -W unreachable_pub
+cargo test
+cargo build
+```
 
 ## Security & Configuration Tips
 
