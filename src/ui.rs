@@ -479,7 +479,6 @@ TlsSni      Domain read from TLS ClientHello Server Name Indication
 DnsTraffic  DNS request/response traffic itself, hidden by default
 DnsCache    Domain inferred from recent DNS response cache
 IpAddress   Remote IP address fallback when no domain signal is available
-ReverseDns  Reserved source for future reverse DNS attribution
 
 i/Esc       Close info"
 }

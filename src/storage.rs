@@ -110,26 +110,6 @@ impl Storage {
         tx.commit()
     }
 
-    pub fn load_since(&self, since: SystemTime) -> rusqlite::Result<Vec<TrafficSnapshot>> {
-        let mut statement = self.conn.prepare(
-            "SELECT
-                endpoint_kind,
-                endpoint,
-                attribution_source,
-                protocol,
-                SUM(download_bytes),
-                SUM(upload_bytes),
-                MIN(first_seen),
-                MAX(last_seen)
-            FROM traffic_buckets
-            WHERE bucket_start >= ?1
-            GROUP BY endpoint_kind, endpoint, attribution_source, protocol",
-        )?;
-        let rows = statement.query_map(params![epoch_seconds(since)], map_traffic_snapshot)?;
-
-        rows.collect()
-    }
-
     pub fn load_current_month(&self) -> rusqlite::Result<Vec<TrafficSnapshot>> {
         self.load_month(&self.current_month()?)
     }
@@ -473,7 +453,8 @@ impl Storage {
         self.migrate_watchlist_unique_index()
     }
 
-    pub fn add_watchlist_rule(
+    #[cfg(test)]
+    fn add_watchlist_rule(
         &self,
         target: &RuleTarget,
         label: Label,
@@ -1229,7 +1210,7 @@ fn non_negative_bytes(value: i64) -> u64 {
     u64::try_from(value).unwrap_or(0)
 }
 
-pub fn set_owner_only(path: &std::path::Path, mode: u32) -> rusqlite::Result<()> {
+fn set_owner_only(path: &std::path::Path, mode: u32) -> rusqlite::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
         .map_err(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))
 }
@@ -1391,7 +1372,7 @@ mod tests {
     }
 
     #[test]
-    fn load_since_restores_aggregated_rows() {
+    fn load_month_restores_aggregated_rows() {
         let mut storage = Storage {
             conn: Connection::open_in_memory().unwrap(),
             private: false,
@@ -1416,7 +1397,7 @@ mod tests {
         storage.flush(std::slice::from_ref(&row)).unwrap();
         storage.flush(&[row]).unwrap();
 
-        let rows = storage.load_since(UNIX_EPOCH).unwrap();
+        let rows = storage.load_month("1970-01").unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].download_delta, 20);
         assert_eq!(rows[0].upload_delta, 10);

@@ -80,6 +80,37 @@ pub fn parse_response(packet: &[u8]) -> Vec<(IpAddr, String)> {
     answers
 }
 
+pub(crate) fn validate_domain_labels(domain: &str) -> Result<(), &'static str> {
+    if domain.is_empty() {
+        return Err("is empty");
+    }
+    if !domain.is_ascii() {
+        return Err("must be ASCII");
+    }
+    if domain.len() > 253 {
+        return Err("exceeds 253 characters");
+    }
+    for label in domain.split('.') {
+        if label.is_empty() {
+            return Err("has an empty label");
+        }
+        if label.len() > 63 {
+            return Err("has a label over 63 characters");
+        }
+        let bytes = label.as_bytes();
+        if bytes.first() == Some(&b'-') || bytes.last() == Some(&b'-') {
+            return Err("has a label starting or ending with '-'");
+        }
+        if !bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+        {
+            return Err("has an invalid character (allowed: alnum and '-')");
+        }
+    }
+    Ok(())
+}
+
 fn read_name(packet: &[u8], mut offset: usize) -> Option<(String, usize)> {
     let mut labels = Vec::new();
     let mut jumped = false;
@@ -113,4 +144,33 @@ fn read_name(packet: &[u8], mut offset: usize) -> Option<(String, usize)> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_domain_labels;
+
+    #[test]
+    fn accepts_valid_hostnames() {
+        assert_eq!(validate_domain_labels("example.com"), Ok(()));
+        assert_eq!(validate_domain_labels("a-1.b.co.id"), Ok(()));
+    }
+
+    #[test]
+    fn rejects_invalid_hostnames() {
+        let long_label = "a".repeat(64);
+        let long_domain = format!("{}.com", vec!["a".repeat(60); 5].join("."));
+        for input in [
+            "",
+            "-bad.com",
+            "bad-.com",
+            "a..b",
+            "under_score.com",
+            long_label.as_str(),
+            long_domain.as_str(),
+            "b\u{fc}cher.de",
+        ] {
+            assert!(validate_domain_labels(input).is_err(), "{input:?}");
+        }
+    }
 }

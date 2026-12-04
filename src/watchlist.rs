@@ -213,10 +213,6 @@ impl WatchlistEngine {
         self.rules.values()
     }
 
-    pub fn get_rule(&self, id: NonZeroU32) -> Option<&Rule> {
-        self.rules.get(&id)
-    }
-
     pub fn match_endpoint(&self, endpoint: &Endpoint) -> Option<MatchedLabel> {
         resolve_candidates(
             [
@@ -470,34 +466,8 @@ fn parse_domain(value: &str) -> Result<String, String> {
     if normalized.is_empty() {
         return Err("domain cannot be empty".to_string());
     }
-    if !normalized.is_ascii() {
-        return Err(format!("domain '{value}' must be ASCII"));
-    }
-    if normalized.len() > 253 {
-        return Err(format!("domain '{value}' exceeds 253 characters"));
-    }
-    for label in normalized.split('.') {
-        if label.is_empty() {
-            return Err(format!("domain '{value}' has an empty label"));
-        }
-        if label.len() > 63 {
-            return Err(format!("domain '{value}' has a label over 63 characters"));
-        }
-        let bytes = label.as_bytes();
-        if bytes.first() == Some(&b'-') || bytes.last() == Some(&b'-') {
-            return Err(format!(
-                "domain '{value}' has a label starting or ending with '-'"
-            ));
-        }
-        if !bytes
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
-        {
-            return Err(format!(
-                "domain '{value}' has an invalid character (allowed: alnum and '-')"
-            ));
-        }
-    }
+    crate::dns::validate_domain_labels(&normalized)
+        .map_err(|reason| format!("domain '{value}' {reason}"))?;
     Ok(normalized)
 }
 

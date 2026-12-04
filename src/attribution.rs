@@ -29,7 +29,6 @@ pub enum AttributionSource {
     HttpHost,
     TlsSni,
     DnsCache,
-    ReverseDns,
     RawIp,
     DnsTraffic,
 }
@@ -40,7 +39,6 @@ impl AttributionSource {
             Self::HttpHost => "http_host",
             Self::TlsSni => "tls_sni",
             Self::DnsCache => "dns_cache",
-            Self::ReverseDns => "reverse_dns",
             Self::RawIp => "raw_ip",
             Self::DnsTraffic => "dns_traffic",
         }
@@ -51,7 +49,6 @@ impl AttributionSource {
             Self::HttpHost => "HttpHost",
             Self::TlsSni => "TlsSni",
             Self::DnsCache => "DnsCache",
-            Self::ReverseDns => "ReverseDns",
             Self::RawIp => "IpAddress",
             Self::DnsTraffic => "DnsTraffic",
         }
@@ -62,7 +59,6 @@ impl AttributionSource {
             "http_host" => Self::HttpHost,
             "tls_sni" => Self::TlsSni,
             "dns_cache" => Self::DnsCache,
-            "reverse_dns" => Self::ReverseDns,
             "dns_traffic" => Self::DnsTraffic,
             _ => Self::RawIp,
         }
@@ -613,25 +609,7 @@ fn parse_sni_extension(data: &[u8]) -> Option<String> {
 fn normalize_hostname(value: &str) -> Option<String> {
     let value = value.trim().trim_end_matches('.');
     let value = strip_http_host_port(value);
-    if value.is_empty() || value.len() > 253 || !value.is_ascii() {
-        return None;
-    }
-
-    for label in value.split('.') {
-        if label.is_empty() || label.len() > 63 {
-            return None;
-        }
-        let bytes = label.as_bytes();
-        if bytes.first() == Some(&b'-') || bytes.last() == Some(&b'-') {
-            return None;
-        }
-        if !bytes
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
-        {
-            return None;
-        }
-    }
+    crate::dns::validate_domain_labels(value).ok()?;
 
     if value.bytes().all(|b| b.is_ascii_digit() || b == b'.') && value.parse::<Ipv4Addr>().is_err()
     {
