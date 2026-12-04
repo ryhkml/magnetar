@@ -581,7 +581,7 @@ fn metadata_event_matches_row(event: &PayloadMetadataEvent, row: &TrafficRow) ->
 }
 
 fn format_event_age(seen_at: u64) -> String {
-    let seen_at = std::time::UNIX_EPOCH + Duration::from_secs(seen_at);
+    let seen_at = crate::tracker::system_time_from_epoch_u64(seen_at);
     format!("{:>6}", format_age(seen_at))
 }
 
@@ -885,8 +885,8 @@ fn protocol_totals(rows: &[TrafficRow]) -> [(u64, u64); 2] {
             IpProtocol::Udp => 1,
             IpProtocol::Other(_) => continue,
         };
-        totals[index].0 += row.download_total;
-        totals[index].1 += row.upload_total;
+        totals[index].0 = totals[index].0.saturating_add(row.download_total);
+        totals[index].1 = totals[index].1.saturating_add(row.upload_total);
     }
     totals
 }
@@ -895,7 +895,10 @@ fn visible_totals(rows: &[TrafficRow]) -> (u64, u64) {
     rows.iter()
         .filter(|row| row.is_group)
         .fold((0, 0), |(downloaded, uploaded), row| {
-            (downloaded + row.download_total, uploaded + row.upload_total)
+            (
+                downloaded.saturating_add(row.download_total),
+                uploaded.saturating_add(row.upload_total),
+            )
         })
 }
 
@@ -1263,6 +1266,11 @@ mod tests {
             truncate_domain_display_name("api.anthropic.com"),
             "api.anthropic.com"
         );
+    }
+
+    #[test]
+    fn format_event_age_handles_u64_max_without_panicking() {
+        assert_ne!(format_event_age(u64::MAX), "");
     }
 
     #[test]

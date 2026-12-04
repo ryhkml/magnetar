@@ -472,17 +472,22 @@ fn remote_addr(packet: &Packet<'_>) -> IpAddr {
     packet.remote_socket().0
 }
 
+pub(crate) fn match_http_method(payload: &[u8]) -> Option<&'static str> {
+    [
+        ("GET", b"GET ".as_slice()),
+        ("POST", b"POST ".as_slice()),
+        ("PUT", b"PUT ".as_slice()),
+        ("DELETE", b"DELETE ".as_slice()),
+        ("HEAD", b"HEAD ".as_slice()),
+        ("OPTIONS", b"OPTIONS ".as_slice()),
+        ("PATCH", b"PATCH ".as_slice()),
+    ]
+    .into_iter()
+    .find_map(|(method, prefix)| payload.starts_with(prefix).then_some(method))
+}
+
 pub fn parse_http_host(payload: &[u8]) -> Option<String> {
-    if !payload.starts_with(b"GET ")
-        && !payload.starts_with(b"POST ")
-        && !payload.starts_with(b"PUT ")
-        && !payload.starts_with(b"DELETE ")
-        && !payload.starts_with(b"HEAD ")
-        && !payload.starts_with(b"OPTIONS ")
-        && !payload.starts_with(b"PATCH ")
-    {
-        return None;
-    }
+    match_http_method(payload)?;
 
     // Decode only the header block.
     // A POST/PUT/PATCH body shares the first segment often enough, and one non-UTF-8 byte in

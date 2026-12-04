@@ -233,7 +233,7 @@ pub struct PayloadMetadataEvent {
 
 impl TrafficRow {
     pub fn total_bytes(&self) -> u64 {
-        self.download_total + self.upload_total
+        self.download_total.saturating_add(self.upload_total)
     }
 }
 
@@ -682,6 +682,12 @@ fn new_counter(
     }
 }
 
+pub(crate) fn system_time_from_epoch_u64(seconds: u64) -> SystemTime {
+    UNIX_EPOCH
+        .checked_add(Duration::from_secs(seconds))
+        .unwrap_or(UNIX_EPOCH)
+}
+
 pub fn rows_from_endpoint_snapshots(
     endpoints: &[EndpointUsageSnapshot],
     show_hidden: bool,
@@ -715,7 +721,7 @@ pub fn rows_from_endpoint_snapshots(
             upload_total: row.upload_total,
             download_rate: row.download_rate,
             upload_rate: row.upload_rate,
-            last_seen: UNIX_EPOCH + Duration::from_secs(row.last_seen),
+            last_seen: system_time_from_epoch_u64(row.last_seen),
             watchlist_label: row_label_for_flow(row, flow_filter),
             watchlist_label_in: row.watchlist_label_in,
             watchlist_label_out: row.watchlist_label_out,
@@ -854,25 +860,24 @@ fn epoch_seconds(time: SystemTime) -> u64 {
 fn interesting_metadata_line(packet: &Packet<'_>, endpoint: &Endpoint) -> Option<String> {
     let direction = direction_label(packet.direction);
 
-    if let Some((method, path)) = parse_http_request(packet.payload) {
-        let host = if endpoint.source == AttributionSource::HttpHost {
-            endpoint.name.clone()
-        } else {
-            crate::attribution::parse_http_host(packet.payload)
-                .unwrap_or_else(|| endpoint.name.clone())
-        };
-        return Some(format!("{direction} HTTP {method} {path} host={host}"));
-    }
+    if packet.protocol == IpProtocol::Tcp && packet.direction == TrafficDirection::Upload {
+        if let Some((method, path)) = parse_http_request(packet.payload) {
+            let host = if endpoint.source == AttributionSource::HttpHost {
+                endpoint.name.clone()
+            } else {
+                crate::attribution::parse_http_host(packet.payload)
+                    .unwrap_or_else(|| endpoint.name.clone())
+            };
+            return Some(format!("{direction} HTTP {method} {path} host={host}"));
+        }
 
-    if packet.direction == TrafficDirection::Upload
-        && endpoint.source == AttributionSource::TlsSni
-        && packet.payload.first() == Some(&22)
-    {
-        return Some(format!("{direction} TLS ClientHello sni={}", endpoint.name));
-    }
+        if endpoint.source == AttributionSource::TlsSni && packet.payload.first() == Some(&22) {
+            return Some(format!("{direction} TLS ClientHello sni={}", endpoint.name));
+        }
 
-    if let Some(sni) = crate::attribution::parse_tls_sni(packet.payload) {
-        return Some(format!("{direction} TLS ClientHello sni={sni}"));
+        if let Some(sni) = crate::attribution::parse_tls_sni(packet.payload) {
+            return Some(format!("{direction} TLS ClientHello sni={sni}"));
+        }
     }
 
     if endpoint.source == AttributionSource::DnsTraffic {
@@ -929,17 +934,7 @@ fn generic_metadata_line(packet: &Packet<'_>) -> String {
 }
 
 fn parse_http_request(payload: &[u8]) -> Option<(&'static str, String)> {
-    let method = [
-        ("GET", b"GET ".as_slice()),
-        ("POST", b"POST ".as_slice()),
-        ("PUT", b"PUT ".as_slice()),
-        ("DELETE", b"DELETE ".as_slice()),
-        ("HEAD", b"HEAD ".as_slice()),
-        ("OPTIONS", b"OPTIONS ".as_slice()),
-        ("PATCH", b"PATCH ".as_slice()),
-    ]
-    .into_iter()
-    .find_map(|(method, prefix)| payload.starts_with(prefix).then_some(method))?;
+    let method = crate::attribution::match_http_method(payload)?;
 
     let request = std::str::from_utf8(crate::attribution::http_header_block(payload)).ok()?;
     let path = request
@@ -961,6 +956,7 @@ fn sanitize_path(path: &str) -> String {
     let mut value = path
         .chars()
         .take(MAX_PREVIEW_PATH_CHARS)
+        .map(|ch| if ch.is_control() { '?' } else { ch })
         .collect::<String>();
     if path.chars().count() > MAX_PREVIEW_PATH_CHARS {
         value.push_str("...");
@@ -1070,8 +1066,8 @@ fn group_summary(group: &GroupKey, children: &[TrafficRow]) -> TrafficRow {
     let mut watchlist_label_out = children[0].watchlist_label_out;
 
     for child in children {
-        download_total += child.download_total;
-        upload_total += child.upload_total;
+        download_total = u64::saturating_add(download_total, child.download_total);
+        upload_total = u64::saturating_add(upload_total, child.upload_total);
         download_rate += child.download_rate;
         upload_rate += child.upload_rate;
         last_seen = last_seen.max(child.last_seen);
@@ -1910,6 +1906,66 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert!(events[0].line.contains("HTTP GET /search host=example.com"));
         assert!(!events[0].line.contains("q=secret"));
+    }
+
+    #[test]
+    fn sanitize_path_strips_control_and_escape_characters() {
+        assert_eq!(
+            sanitize_path("/ok/path\x1b]52;c;abc\x07?token=1"),
+            "/ok/path?]52;c;abc?"
+        );
+        assert_eq!(sanitize_path("/a\r\nb\x7f"), "/a??b?");
+    }
+
+    #[test]
+    fn http_metadata_ignores_download_packets() {
+        let payload = b"GET /\x1b[2J HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        let packet = Packet {
+            protocol: IpProtocol::Tcp,
+            source: IpAddr::from([93, 184, 216, 34]),
+            destination: IpAddr::from([192, 168, 1, 10]),
+            source_port: Some(80),
+            destination_port: Some(50000),
+            direction: TrafficDirection::Download,
+            byte_len: payload.len() as u64,
+            payload,
+        };
+        let endpoint = Endpoint {
+            kind: EndpointKind::Domain,
+            name: "example.com".to_string(),
+            source: AttributionSource::HttpHost,
+            protocol: IpProtocol::Tcp,
+        };
+        assert!(interesting_metadata_line(&packet, &endpoint).is_none());
+    }
+
+    #[test]
+    fn rows_from_endpoint_snapshots_clamps_overflowing_last_seen() {
+        let snapshots = vec![EndpointUsageSnapshot {
+            endpoint: Endpoint {
+                kind: EndpointKind::Domain,
+                name: "example.com".to_string(),
+                source: AttributionSource::TlsSni,
+                protocol: IpProtocol::Tcp,
+            },
+            download_total: 10,
+            upload_total: 5,
+            download_rate: 0.0,
+            upload_rate: 0.0,
+            last_seen: u64::MAX,
+            watchlist_label: None,
+            watchlist_label_in: None,
+            watchlist_label_out: None,
+        }];
+        let rows = rows_from_endpoint_snapshots(
+            &snapshots,
+            false,
+            WatchlistFilter::Default,
+            FlowFilter::All,
+            "",
+            SortMode::Name,
+        );
+        assert_eq!(rows[0].last_seen, UNIX_EPOCH);
     }
 
     #[test]
