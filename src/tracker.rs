@@ -7,7 +7,7 @@ use crate::watchlist::{
 };
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,6 +20,7 @@ const MAX_PREVIEW_NAME_CHARS: usize = 253;
 const MAX_COUNTERS: usize = 50_000;
 const MAX_RATE_COUNTERS: usize = 50_000;
 const COUNTER_EVICTION_BATCH: usize = 512;
+const COUNTER_CAP_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortMode {
@@ -106,6 +107,7 @@ pub struct Tracker {
     rate_counters: HashMap<Endpoint, RateCounter>,
     metadata_events: VecDeque<PayloadMetadataEvent>,
     rate_started: Instant,
+    last_counter_cap_log: Option<Instant>,
     watchlist: Arc<WatchlistEngine>,
     show_hidden: bool,
     watchlist_filter: WatchlistFilter,
@@ -286,6 +288,7 @@ impl Tracker {
             rate_counters: HashMap::new(),
             metadata_events: VecDeque::new(),
             rate_started: now,
+            last_counter_cap_log: None,
             watchlist,
             show_hidden,
             watchlist_filter: WatchlistFilter::Default,
@@ -308,7 +311,7 @@ impl Tracker {
     // the IP row, which the monthly report already separates from attributed totals.
     pub fn record_packet_at(&mut self, packet: &Packet<'_>, now: Instant, wall_time: SystemTime) {
         let endpoint = self.attributor.attribute(packet, now);
-        self.prepare_counter_slot(&endpoint);
+        self.prepare_counter_slot(&endpoint, now);
 
         let watchlist = &self.watchlist;
         let counter = self
@@ -523,16 +526,26 @@ impl Tracker {
             .record(slot, direction, bytes);
     }
 
-    fn prepare_counter_slot(&mut self, endpoint: &Endpoint) {
+    fn prepare_counter_slot(&mut self, endpoint: &Endpoint, now: Instant) {
         if self.counters.contains_key(endpoint) || self.counters.len() < MAX_COUNTERS {
             return;
         }
 
-        if self.evict_flushed_counters() == 0 {
+        if self.evict_flushed_counters() == 0 && self.should_log_counter_cap(now) {
             eprintln!(
                 "warn: endpoint counter cap reached; preserving unflushed counters to avoid data loss"
             );
         }
+    }
+
+    fn should_log_counter_cap(&mut self, now: Instant) -> bool {
+        let due = self
+            .last_counter_cap_log
+            .is_none_or(|last| now.saturating_duration_since(last) >= COUNTER_CAP_LOG_INTERVAL);
+        if due {
+            self.last_counter_cap_log = Some(now);
+        }
+        due
     }
 
     /// Evict the oldest flushed counters, in one batch.
@@ -551,15 +564,19 @@ impl Tracker {
             return 0;
         }
         let target = COUNTER_EVICTION_BATCH.min(victims.len());
-        victims.sort_unstable_by_key(|(_, last_seen)| *last_seen);
-        victims.truncate(target);
+        if target < victims.len() {
+            victims.select_nth_unstable_by_key(target, |(_, last_seen)| *last_seen);
+            victims.truncate(target);
+        }
 
-        for (endpoint, _) in &victims {
+        let evicted: HashSet<Endpoint> =
+            victims.into_iter().map(|(endpoint, _)| endpoint).collect();
+        for endpoint in &evicted {
             self.counters.remove(endpoint);
             self.rate_counters.remove(endpoint);
-            self.attributor.forget_connections_for_endpoint(endpoint);
         }
-        victims.len()
+        self.attributor.forget_connections_for_endpoints(&evicted);
+        evicted.len()
     }
 
     /// Drop the stalest rate counters when over the cap.
@@ -571,13 +588,16 @@ impl Tracker {
             return;
         }
 
-        let excess = self.rate_counters.len() - MAX_RATE_COUNTERS;
+        let target = MAX_RATE_COUNTERS.saturating_sub(COUNTER_EVICTION_BATCH);
+        let excess = self.rate_counters.len() - target;
         let mut victims: Vec<(Endpoint, u64)> = self
             .rate_counters
             .iter()
             .map(|(endpoint, counter)| (endpoint.clone(), counter.newest_slot()))
             .collect();
-        victims.sort_unstable_by_key(|(_, slot)| *slot);
+        if excess < victims.len() {
+            victims.select_nth_unstable_by_key(excess, |(_, slot)| *slot);
+        }
         for (endpoint, _) in victims.into_iter().take(excess) {
             self.rate_counters.remove(&endpoint);
         }
@@ -1776,7 +1796,10 @@ mod tests {
         }
         tracker.cap_rate_counters();
 
-        assert_eq!(tracker.rate_counters.len(), MAX_RATE_COUNTERS);
+        assert_eq!(
+            tracker.rate_counters.len(),
+            MAX_RATE_COUNTERS - COUNTER_EVICTION_BATCH
+        );
         let newest = format!("host{}.example.com", MAX_RATE_COUNTERS + 9);
         assert!(
             tracker
@@ -1785,6 +1808,51 @@ mod tests {
                 .any(|endpoint| endpoint.name == newest),
             "the most recently active endpoint must survive the cap"
         );
+    }
+
+    #[test]
+    fn cap_rate_counters_evicts_a_batch_instead_of_one() {
+        let mut tracker = Tracker::new(true);
+        for i in 0..=MAX_RATE_COUNTERS {
+            let endpoint = Endpoint {
+                kind: EndpointKind::Domain,
+                name: format!("host{i}.example.com"),
+                source: AttributionSource::TlsSni,
+                protocol: IpProtocol::Tcp,
+            };
+            tracker.rate_counters.entry(endpoint).or_default().record(
+                i as u64,
+                TrafficDirection::Download,
+                1,
+            );
+        }
+
+        tracker.cap_rate_counters();
+
+        assert_eq!(
+            tracker.rate_counters.len(),
+            MAX_RATE_COUNTERS - COUNTER_EVICTION_BATCH
+        );
+        for i in (MAX_RATE_COUNTERS - 10)..=MAX_RATE_COUNTERS {
+            let name = format!("host{i}.example.com");
+            assert!(
+                tracker
+                    .rate_counters
+                    .keys()
+                    .any(|endpoint| endpoint.name == name),
+                "newest entry {name} must survive the batch eviction"
+            );
+        }
+    }
+
+    #[test]
+    fn counter_cap_warning_is_throttled() {
+        let mut tracker = Tracker::new(true);
+        let t0 = Instant::now();
+
+        assert!(tracker.should_log_counter_cap(t0));
+        assert!(!tracker.should_log_counter_cap(t0 + Duration::from_secs(10)));
+        assert!(tracker.should_log_counter_cap(t0 + Duration::from_secs(60)));
     }
 
     #[test]

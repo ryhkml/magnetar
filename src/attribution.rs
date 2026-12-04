@@ -1,6 +1,6 @@
 use crate::packet::{ConnectionKey, IpProtocol, Packet, TrafficDirection};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
@@ -12,6 +12,7 @@ const PENDING_TTL: Duration = Duration::from_secs(10);
 const PRUNE_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_PENDING_PAYLOAD: usize = 8 * 1024;
 const MAX_DNS_CACHE_ENTRIES: usize = 10_000;
+const DNS_CACHE_EVICTION_BATCH: usize = 512;
 const MAX_CONNECTION_ENTRIES: usize = 50_000;
 const MAX_PENDING_PAYLOAD_ENTRIES: usize = 2_000;
 const PENDING_CAP_LOG_INTERVAL: Duration = Duration::from_secs(60);
@@ -172,9 +173,9 @@ impl Attributor {
         endpoint
     }
 
-    pub fn forget_connections_for_endpoint(&mut self, endpoint: &Endpoint) {
+    pub fn forget_connections_for_endpoints(&mut self, endpoints: &HashSet<Endpoint>) {
         self.connections
-            .retain(|_, entry| &entry.endpoint != endpoint);
+            .retain(|_, entry| !endpoints.contains(&entry.endpoint));
     }
 
     fn remember_connection(&mut self, key: ConnectionKey, endpoint: Endpoint, now: Instant) {
@@ -289,6 +290,7 @@ impl Attributor {
 
     fn observe_dns(&mut self, packet: &Packet<'_>, now: Instant) {
         if packet.protocol != IpProtocol::Udp
+            || packet.direction != TrafficDirection::Download
             || !matches!(packet.source_port, Some(53))
             || packet.payload.len() < 12
         {
@@ -301,9 +303,11 @@ impl Attributor {
             };
             if !self.dns_cache.contains_key(&addr) && self.dns_cache.len() >= MAX_DNS_CACHE_ENTRIES
             {
-                evict_oldest_entries(&mut self.dns_cache, MAX_DNS_CACHE_ENTRIES - 1, |e| {
-                    e.seen_at
-                });
+                evict_oldest_entries(
+                    &mut self.dns_cache,
+                    MAX_DNS_CACHE_ENTRIES.saturating_sub(DNS_CACHE_EVICTION_BATCH),
+                    |e| e.seen_at,
+                );
             }
             self.dns_cache.insert(
                 addr,
@@ -404,9 +408,11 @@ pub(crate) fn evict_oldest_entries<K, V>(
     }
     let excess = map.len() - target_len;
     let mut victims: Vec<(K, Instant)> = map.iter().map(|(k, v)| (k.clone(), seen_at(v))).collect();
-    victims.sort_unstable_by_key(|(_, t)| *t);
-    for (key, _) in victims.into_iter().take(excess) {
-        map.remove(&key);
+    if excess < victims.len() {
+        victims.select_nth_unstable_by_key(excess, |(_, t)| *t);
+    }
+    for (key, _) in victims.iter().take(excess) {
+        map.remove(key);
     }
 }
 
@@ -726,8 +732,76 @@ mod tests {
         attributor.attribute(&second, now);
         assert_eq!(attributor.connections.len(), 2);
 
-        attributor.forget_connections_for_endpoint(&first_endpoint);
+        attributor.forget_connections_for_endpoints(&HashSet::from([first_endpoint]));
         assert_eq!(attributor.connections.len(), 1);
+    }
+
+    #[test]
+    fn observe_dns_evicts_a_batch_when_cache_is_full() {
+        let mut attributor = Attributor::default();
+        let base = Instant::now();
+        for i in 0..u32::try_from(MAX_DNS_CACHE_ENTRIES).unwrap() {
+            attributor.dns_cache.insert(
+                IpAddr::from(Ipv4Addr::from(0x0a00_0000 + i)),
+                DnsEntry {
+                    hostname: format!("host{i}.example.com"),
+                    seen_at: base + Duration::from_micros(u64::from(i)),
+                },
+            );
+        }
+        let dns_response = [
+            0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x07, b'e',
+            b'x', b'a', b'm', b'p', b'l', b'e', 0x03, b'c', b'o', b'm', 0x00, 0x00, 0x01, 0x00,
+            0x01, 0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 93, 184,
+            216, 34,
+        ];
+        let dns_packet = Packet {
+            protocol: IpProtocol::Udp,
+            source: IpAddr::from([1, 1, 1, 1]),
+            destination: IpAddr::from([192, 168, 1, 10]),
+            source_port: Some(53),
+            destination_port: Some(50000),
+            direction: TrafficDirection::Download,
+            byte_len: dns_response.len() as u64,
+            payload: &dns_response,
+        };
+
+        attributor.attribute(&dns_packet, base + Duration::from_secs(1));
+
+        assert_eq!(
+            attributor.dns_cache.len(),
+            MAX_DNS_CACHE_ENTRIES - DNS_CACHE_EVICTION_BATCH + 1
+        );
+        assert!(
+            attributor
+                .dns_cache
+                .contains_key(&IpAddr::from([93, 184, 216, 34]))
+        );
+    }
+
+    #[test]
+    fn observe_dns_ignores_upload_packets() {
+        let mut attributor = Attributor::default();
+        let dns_response = [
+            0x12, 0x34, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x07, b'e',
+            b'x', b'a', b'm', b'p', b'l', b'e', 0x03, b'c', b'o', b'm', 0x00, 0x00, 0x01, 0x00,
+            0x01, 0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 93, 184,
+            216, 34,
+        ];
+        let dns_packet = Packet {
+            protocol: IpProtocol::Udp,
+            source: IpAddr::from([192, 168, 1, 10]),
+            destination: IpAddr::from([1, 1, 1, 1]),
+            source_port: Some(53),
+            destination_port: Some(50000),
+            direction: TrafficDirection::Upload,
+            byte_len: dns_response.len() as u64,
+            payload: &dns_response,
+        };
+
+        attributor.attribute(&dns_packet, Instant::now());
+
+        assert!(attributor.dns_cache.is_empty());
     }
 
     #[test]
