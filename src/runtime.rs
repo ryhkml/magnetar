@@ -64,7 +64,14 @@ impl CaptureRuntime {
 
         if self.last_flush.elapsed() >= DB_FLUSH_INTERVAL {
             match self.flush() {
-                Ok(()) => self.roll_over_month_if_needed()?,
+                Ok(()) => {
+                    self.roll_over_month_if_needed()?;
+                    if self.maintenance_pending
+                        || self.last_prune.elapsed() >= REPORT_AND_PRUNE_INTERVAL
+                    {
+                        self.run_maintenance()?;
+                    }
+                }
                 // Lock contention (e.g. a concurrent `watchlist --db`) is transient: the
                 // flush rolls back without touching flushed markers, so unflushed deltas
                 // survive and the next tick retries. Don't take the daemon down for it.
@@ -80,10 +87,6 @@ impl CaptureRuntime {
         }
 
         self.capture.log_dropped_packets(Instant::now());
-
-        if self.maintenance_pending || self.last_prune.elapsed() >= REPORT_AND_PRUNE_INTERVAL {
-            self.run_maintenance()?;
-        }
 
         Ok(())
     }
@@ -103,7 +106,8 @@ impl CaptureRuntime {
         };
         self.tracker.reset_for_month(snapshots);
         self.active_month = month;
-        self.run_maintenance()
+        self.maintenance_pending = true;
+        Ok(())
     }
 
     fn run_maintenance(&mut self) -> Result<(), Box<dyn std::error::Error>> {
