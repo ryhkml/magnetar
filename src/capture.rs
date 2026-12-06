@@ -9,10 +9,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 const ETH_P_ALL: u16 = 0x0003;
-// One byte over the largest frame the kernel can hand us: a 65,535-byte IP packet plus an
-// Ethernet header (14, or 22 with two VLAN tags).
-// `recvfrom` truncates silently, and a truncated packet fails the `packet.len() < total_len`
-// check in the parser, so an undersized buffer drops those frames instead of counting them.
+
 const DEFAULT_BUFFER_SIZE: usize = 65_536 + 64;
 const ARPHRD_ETHER: u16 = 1;
 const DROP_LOG_INTERVAL: Duration = Duration::from_secs(60);
@@ -128,11 +125,6 @@ impl Capture {
         self.fd.as_raw_fd()
     }
 
-    /// Packets the kernel dropped since the last call, because the receive queue was full.
-    ///
-    /// Without this a stall in the event loop just makes the numbers quietly low, and "low
-    /// because there was little traffic" is indistinguishable from "low because we missed it".
-    /// `PACKET_STATISTICS` resets the counters on read, so each call reports one interval.
     fn take_drops(&self) -> u32 {
         let mut stats: libc::tpacket_stats = unsafe { mem::zeroed() };
         let mut len = socklen_of::<libc::tpacket_stats>();
@@ -273,8 +265,6 @@ impl CaptureManager {
         self.capture.as_ref().map(Capture::raw_fd)
     }
 
-    /// Log kernel drops, at most once per `DROP_LOG_INTERVAL`, so a busy loop that starves
-    /// the capture socket leaves a trace instead of silently undercounting.
     pub fn log_dropped_packets(&mut self, now: Instant) {
         let Some(capture) = self.capture.as_ref() else {
             return;
@@ -503,11 +493,6 @@ fn default_route_interface() -> Option<String> {
         .find(|interface| is_usable_interface(interface))
 }
 
-// Read the route tables through `/proc/self/net`, never `/proc/net`.
-// The daemon unit sets `ProcSubset=pid`, which hides every non-PID entry at the root of
-// /proc — including the `/proc/net` symlink — so `/proc/net/route` is ENOENT there and this
-// whole fallback would silently return no candidates.
-// `/proc/self/net` is under a PID directory and stays readable either way.
 fn ipv4_default_route_candidates() -> Vec<RouteCandidate> {
     let Ok(routes) = fs::read_to_string("/proc/self/net/route") else {
         return Vec::new();
@@ -550,8 +535,6 @@ fn parse_ipv4_default_routes(routes: &str) -> Vec<RouteCandidate> {
     candidates
 }
 
-// `/proc/self/net/ipv6_route` columns are:
-// dst(0) dst_plen(1) src(2) src_plen(3) nexthop(4) metric(5) refcnt(6) use(7) flags(8) device(9).
 fn parse_ipv6_default_routes(routes: &str) -> Vec<RouteCandidate> {
     let mut candidates = Vec::new();
 
@@ -567,8 +550,7 @@ fn parse_ipv6_default_routes(routes: &str) -> Vec<RouteCandidate> {
         let Ok(flags) = u32::from_str_radix(fields[8], 16) else {
             continue;
         };
-        // Unreachable and blackhole default routes are listed with RTF_UP clear; the IPv4
-        // parser already skips them and the two tables feed one shared candidate list.
+
         if flags & u32::from(libc::RTF_UP) == 0 {
             continue;
         }
@@ -666,12 +648,6 @@ mod tests {
 
     #[test]
     fn ipv6_route_candidates_parse_default_routes_by_metric() {
-        // Kernel column order: dst plen src src_plen nexthop metric refcnt use flags device.
-        // The metric is field 5; field 6 is the reference count, which is unrelated to route
-        // priority, so wg0 (metric 0x32 = 50) must win over wlan0 (metric 0x258 = 600) even
-        // though wg0 has the lower reference count.
-        // The unreachable default on lo has RTF_UP clear and the /40 prefix is not a default
-        // route, so neither becomes a candidate.
         let routes = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000032 00000002 00000000 00000003 wg0\n\
                       00000000000000000000000000000000 00 00000000000000000000000000000000 00 fe800000000000000000000000000001 00000258 00000009 00000000 00000003 wlan0\n\
                       00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200200 lo\n\
@@ -709,15 +685,12 @@ mod tests {
 
     #[test]
     fn unmatched_address_returns_none() {
-        // TEST-NET-1 (RFC 5737) — guaranteed not assigned to any local interface.
         let name = interface_for_ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
         assert!(name.is_none());
     }
 
     #[test]
     fn local_addr_probe_handles_unreachable_remote_gracefully() {
-        // 0.0.0.0 is unspecified; connect() should either fail or yield a useless local addr.
-        // Either way, the helper must not panic and must return Option cleanly.
         let _ = local_addr_for_remote(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     }
 }

@@ -182,7 +182,6 @@ impl RateCounter {
         }
     }
 
-    /// Newest bucket slot this counter holds; `0` when it has never recorded anything.
     fn newest_slot(&self) -> u64 {
         self.buckets
             .iter()
@@ -315,13 +314,6 @@ impl Tracker {
         self.record_packet_at(packet, now, SystemTime::now());
     }
 
-    // Attribution only ever applies forward, never retroactively.
-    // A raw-IP endpoint is named `remote_ip:port`, so every TCP connection to the same
-    // address shares one counter; moving that counter when one connection learns its SNI
-    // would relabel bytes that other connections to the same address contributed, and a
-    // single CDN address serves many names.
-    // The cost of not moving them is that the pre-attribution bytes of a connection stay on
-    // the IP row, which the monthly report already separates from attributed totals.
     pub fn record_packet_at(&mut self, packet: &Packet<'_>, now: Instant, wall_time: SystemTime) {
         let endpoint = self.attributor.attribute(packet, now);
         self.prepare_counter_slot(&endpoint, now);
@@ -371,9 +363,6 @@ impl Tracker {
             counter.last_seen = counter.last_seen.max(snapshot.last_seen);
         }
 
-        // Restored rows are all flushed by definition, so trimming here is lossless. Without
-        // it a month with more than MAX_COUNTERS endpoints starts over the cap and stays
-        // there, because eviction only runs when a *new* endpoint arrives.
         while self.counters.len() > MAX_COUNTERS && self.evict_flushed_counters() > 0 {}
     }
 
@@ -574,11 +563,6 @@ impl Tracker {
         due
     }
 
-    /// Evict the oldest flushed counters, in one batch.
-    ///
-    /// Finding a single victim costs a full scan of the map, so evicting one per new endpoint
-    /// made endpoint churn at the cap O(n) per packet.
-    /// Freeing a slice of the cap at once amortises that scan over the whole batch.
     fn evict_flushed_counters(&mut self) -> usize {
         let mut victims: Vec<(Endpoint, u64)> = self
             .counters
@@ -605,10 +589,6 @@ impl Tracker {
         evicted.len()
     }
 
-    /// Drop the stalest rate counters when over the cap.
-    ///
-    /// The old cap removed whatever the hash order produced first, which could zero the
-    /// displayed rate of an endpoint that was actively transferring.
     fn cap_rate_counters(&mut self) {
         if self.rate_counters.len() <= MAX_RATE_COUNTERS {
             return;
@@ -644,10 +624,6 @@ impl Tracker {
         let line = if let Some(line) = interesting_metadata_line(packet, endpoint) {
             line
         } else {
-            // The generic TCP/UDP fallback fires for nearly every packet, yet only 64
-            // events are ever retained. Collapse a burst from the same endpoint within
-            // the same second into one event so the per-packet `format!`/SocketAddr
-            // allocation is skipped on the hot path.
             if self
                 .metadata_events
                 .iter()
@@ -724,8 +700,6 @@ pub fn rows_from_endpoint_snapshots(
     let query = endpoint_query.to_lowercase();
     let raw_rows = endpoints
         .iter()
-        // Idle IP fallback and DNS rows stay hidden, but a row with a live rate is traffic
-        // happening right now, so it must not be invisible in the default view.
         .filter(|row| {
             show_hidden
                 || row.endpoint.kind == EndpointKind::Domain
@@ -776,8 +750,6 @@ fn flow_filter_matches(row: &EndpointUsageSnapshot, flow_filter: FlowFilter) -> 
     }
 }
 
-/// Case-insensitive substring match against the full endpoint name (`domain`, `ip:port`,
-/// `[ipv6]:port`), so a port number or a partial address both work.
 fn endpoint_query_matches(name: &str, query: &str) -> bool {
     query.is_empty() || name.to_lowercase().contains(query)
 }
@@ -866,8 +838,6 @@ fn sort_child_rows(children: &mut [TrafficRow], sort_mode: SortMode) {
     }
 }
 
-/// Stable ordering for the transports, so a TCP and a UDP child with the same name do not
-/// swap places between redraws.
 fn protocol_rank(protocol: IpProtocol) -> u8 {
     match protocol {
         IpProtocol::Tcp => 0,
@@ -929,9 +899,6 @@ fn interesting_metadata_line(packet: &Packet<'_>, endpoint: &Endpoint) -> Option
     None
 }
 
-/// DNS labels are arbitrary bytes that only have to be valid UTF-8 to reach here, while every
-/// other name in the preview has been through `normalize_hostname`.
-/// Keep them to the same character set so one unusual query cannot reshape the popup.
 fn sanitize_preview_name(name: &str) -> String {
     name.chars()
         .map(|ch| {
@@ -1045,13 +1012,6 @@ pub(crate) fn ip_child_name(name: &str) -> String {
         .map_or_else(|| name.to_string(), |port| format!(":{port}"))
 }
 
-/// Split an IP endpoint name into address and optional port.
-///
-/// Endpoint names are produced by `SocketAddr`/`IpAddr` formatting, so both `1.2.3.4:443` and
-/// `[2001:db8::1]:443` round-trip; the trailing `rsplit_once` only catches names that were
-/// never formatted that way.
-/// This is the one place that walk lives — the watchlist matcher and the watchlist CLI used
-/// to carry their own near-identical copies.
 #[must_use]
 pub fn parse_ip_endpoint(name: &str) -> Option<IpEndpoint> {
     if let Ok(addr) = name.parse::<SocketAddr>() {
@@ -1830,7 +1790,7 @@ mod tests {
             "restore left {} counters over the {MAX_COUNTERS} cap",
             tracker.counters.len()
         );
-        // Restored rows are already flushed, so trimming must not create a pending delta.
+
         assert!(tracker.snapshots().is_empty());
     }
 
@@ -1844,7 +1804,7 @@ mod tests {
                 source: AttributionSource::TlsSni,
                 protocol: IpProtocol::Tcp,
             };
-            // Older entries get older slots; the newest 10 are the busiest.
+
             tracker.rate_counters.entry(endpoint).or_default().record(
                 i as u64,
                 TrafficDirection::Download,
@@ -1915,7 +1875,7 @@ mod tests {
     #[test]
     fn attribution_applies_forward_without_relabelling_earlier_bytes() {
         let mut tracker = Tracker::new(true);
-        // Same connection: unidentifiable bytes first, then a readable Host header.
+
         let first = packet(
             TrafficDirection::Upload,
             [192, 168, 1, 10],
@@ -1943,8 +1903,6 @@ mod tests {
                 .map(|row| row.upload_total)
         };
 
-        // The bytes seen before the host was readable stay on the IP row. Moving them would
-        // mean relabelling traffic from every other connection sharing that `ip:port`.
         assert_eq!(uploaded(":80"), Some(first.payload.len() as u64));
         assert_eq!(uploaded("example.com"), Some(second.payload.len() as u64));
     }
@@ -2435,7 +2393,7 @@ mod tests {
         assert_eq!(tcp.upload_total, 10);
         assert_eq!(udp.download_total, 300);
         assert_eq!(udp.upload_total, 20);
-        // The group summary still totals both transports.
+
         let group = rows
             .iter()
             .find(|row| row.is_group && row.display_name == "cloudflare-dns.com")
@@ -2535,7 +2493,7 @@ mod tests {
         let mut tracker = Tracker::new(true);
         let now = Instant::now();
         let wall = UNIX_EPOCH + Duration::from_secs(1000);
-        // Plain payload: no HTTP/TLS/DNS attribution, so it takes the generic fallback arm.
+
         let pkt = packet(
             TrafficDirection::Download,
             [93, 184, 216, 34],

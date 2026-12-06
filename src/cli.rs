@@ -9,8 +9,6 @@ pub struct Cli {
     pub command: Option<Command>,
 }
 
-/// Outcome of a failed `Cli::parse`: `--help` is a success the caller prints to stdout and
-/// exits 0; everything else is an error printed to stderr with a non-zero exit.
 pub enum CliExit {
     Help(String),
     Error(String),
@@ -39,12 +37,6 @@ pub enum Command {
 }
 
 impl Cli {
-    /// Parse `argv`.
-    ///
-    /// Read as `OsString`: `env::args()` panics on an argument that is not valid UTF-8, and
-    /// `--db` takes a path, which on Linux is an arbitrary byte string. Only the path keeps
-    /// its raw bytes; everything else has to be UTF-8 to mean anything and is rejected with a
-    /// message rather than a panic.
     pub fn parse() -> Result<Self, CliExit> {
         let mut cli = Self::default();
         let mut args = env::args_os().skip(1).peekable();
@@ -97,7 +89,6 @@ impl Cli {
     }
 }
 
-/// Take the next argument as text, rejecting bytes that are not valid UTF-8.
 fn next_text<I: Iterator<Item = OsString>>(
     args: &mut std::iter::Peekable<I>,
     flag: &str,

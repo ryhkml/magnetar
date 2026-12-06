@@ -20,16 +20,12 @@ const RETENTION_MONTHS: i64 = 13;
 pub struct Storage {
     conn: Connection,
     reports_dir: PathBuf,
-    /// The default per-user store, which holds browsing history and stays owner-only.
-    /// An explicit `--db` path is the daemon's group-shared store, governed by systemd.
+
     private: bool,
 }
 
 impl Storage {
     pub fn open(path: Option<PathBuf>) -> rusqlite::Result<Self> {
-        // The default (standalone) path holds sensitive browsing history and must stay
-        // owner-only. An explicit `--db` path is the daemon's group-shared store, governed
-        // by systemd (0750 state dir, UMask=0027), so leave its permissions untouched.
         let (path, private) = match path {
             Some(path) => (path, false),
             None => (default_db_path()?, true),
@@ -48,9 +44,7 @@ impl Storage {
         }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        // The daemon DB is shared with the daemon user; a direct `watchlist --db` CLI
-        // invocation can contend with the daemon's 1 s flush. Wait instead of failing
-        // immediately on lock.
+
         conn.busy_timeout(Duration::from_secs(5))?;
 
         let reports_dir = path
@@ -65,13 +59,6 @@ impl Storage {
         Ok(storage)
     }
 
-    /// Report generation and retention pruning, for a caller that owns the database.
-    ///
-    /// These used to run inside `open`, which made every read-only `magnetar watchlist`
-    /// invocation write report files and DELETE retention-expired rows as a side effect.
-    /// It also meant whichever process opened the store first created `reports/` with its own
-    /// ownership and umask, so a `sudo magnetar watchlist … --db` before the daemon's first
-    /// start left a root-owned directory the daemon could never write to.
     pub fn run_maintenance(&self) -> rusqlite::Result<()> {
         self.generate_monthly_reports()?;
         self.prune()
@@ -161,12 +148,6 @@ impl Storage {
         Ok(generated)
     }
 
-    /// Months with at least one bucket, oldest first, excluding the month still in progress.
-    ///
-    /// A `SELECT DISTINCT strftime(...)` over the whole table is a full scan (2.5 s at 1.8 M
-    /// rows) and this runs on every open and every hour.
-    /// The candidate months are a short, bounded list, so walk them and probe each with an
-    /// indexed range instead.
     fn completed_months(&self) -> rusqlite::Result<Vec<String>> {
         let Some(first_month) = self.first_month()? else {
             return Ok(Vec::new());
@@ -199,7 +180,6 @@ impl Storage {
             })
     }
 
-    /// Month of the oldest bucket, or `None` when the table is empty.
     fn first_month(&self) -> rusqlite::Result<Option<String>> {
         self.conn.query_row(
             "SELECT strftime('%Y-%m', MIN(bucket_start), 'unixepoch', 'localtime')
@@ -1212,8 +1192,6 @@ fn map_traffic_snapshot(row: &Row<'_>) -> rusqlite::Result<TrafficSnapshot> {
     })
 }
 
-/// Stored epoch second as a `SystemTime`, clamped rather than added blindly: `UNIX_EPOCH + d`
-/// panics on overflow, and these values come off disk.
 fn system_time_from_epoch(seconds: i64) -> SystemTime {
     UNIX_EPOCH
         .checked_add(Duration::from_secs(u64::try_from(seconds).unwrap_or(0)))
@@ -1502,9 +1480,6 @@ mod tests {
         storage.migrate().unwrap();
         assert_eq!(storage.completed_months().unwrap(), Vec::<String>::new());
 
-        // 2024-01 and 2024-03 carry traffic, 2024-02 does not, so the month walk has to skip
-        // a gap and cross year boundaries on its way to the current month.
-        // Timestamps sit mid-month so no timezone shifts them into a neighbouring month.
         let now = epoch_seconds(SystemTime::now());
         for bucket_start in [1_705_320_000i64, 1_710_504_000, now] {
             storage
@@ -1519,7 +1494,6 @@ mod tests {
                 .unwrap();
         }
 
-        // The in-progress month owns the `now` row and must stay out of the list.
         assert_eq!(storage.completed_months().unwrap(), ["2024-01", "2024-03"]);
     }
 

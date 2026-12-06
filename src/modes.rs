@@ -25,11 +25,8 @@ extern "C" fn on_shutdown_signal(_signal: libc::c_int) {
     SHUTDOWN.store(true, Ordering::Relaxed);
 }
 
-/// Ask for SIGTERM/SIGINT to set a flag instead of killing the process outright, so the
-/// daemon can flush the counters accumulated since the last 1 s tick before it exits.
 fn install_shutdown_handler() {
     for signal in [libc::SIGTERM, libc::SIGINT] {
-        // SAFETY: the handler only stores into a static AtomicBool, which is async-signal-safe.
         unsafe {
             libc::signal(
                 signal,

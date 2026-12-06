@@ -125,10 +125,7 @@ pub struct WatchlistRuleSnapshot {
     pub id: NonZeroU32,
     pub target_kind: String,
     pub target_value: String,
-    // Optional so a snapshot from an older daemon, which does not send this field, still
-    // deserializes.
-    // Without that, `watchlist list` and the viewer TUI both fail outright in the window
-    // between installing a new binary and restarting the service.
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<Label>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -349,12 +346,6 @@ impl WatchlistEngine {
     }
 }
 
-/// Pick the winning label: highest specificity, then drop `Ignored` unless it is alone, then
-/// `Watched` before `Trusted` before `Ignored`.
-///
-/// This is the single definition of that order. It was previously written out three times —
-/// here, in the tracker, and again as `label_rank` in the storage reports — which is three
-/// places to keep in step.
 pub fn resolve_candidates<I: IntoIterator<Item = MatchedLabel>>(
     candidates: I,
 ) -> Option<MatchedLabel> {
@@ -377,7 +368,6 @@ pub fn resolve_candidates<I: IntoIterator<Item = MatchedLabel>>(
     pool.into_iter().min_by_key(|c| label_rank(c.label))
 }
 
-/// Precedence of a label when two rules tie on specificity. Lower wins.
 #[must_use]
 pub fn label_rank(label: Label) -> u8 {
     match label {

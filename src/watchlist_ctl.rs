@@ -240,9 +240,7 @@ pub(crate) fn run_watchlist_command(
                 })?),
                 None => None,
             };
-            // `add` and `rm` already route through the daemon when no `--db` is given.
-            // Without the same branch here, `list` would read (and create) the caller's own
-            // database and report "no rules" for every rule the daemon holds.
+
             let daemon_rules = if db_path.is_none() {
                 try_daemon_watchlist_rules()?
             } else {

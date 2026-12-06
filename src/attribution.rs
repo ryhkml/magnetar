@@ -100,11 +100,10 @@ struct ConnectionEntry {
 struct PendingPayload {
     payload: Vec<u8>,
     seen_at: Instant,
-    /// Set once the cap is hit without finding a host, so the connection stops re-buffering.
+
     gave_up: bool,
 }
 
-/// Reassembled TLS handshake bytes from QUIC Initial packets of one connection.
 struct QuicCrypto {
     data: Vec<u8>,
     seen_at: Instant,
@@ -187,13 +186,6 @@ impl Attributor {
         );
     }
 
-    /// Read the SNI from a QUIC client Initial packet.
-    ///
-    /// Initial packets carry their `ClientHello` protected with keys derived from the packet's
-    /// destination connection ID, so the name is readable without session keys (RFC 9001
-    /// section 5.2). A `ClientHello` can span several Initial packets, so the handshake stream
-    /// is reassembled per connection; bytes counted before the name is readable stay on the
-    /// IP row, matching the forward-only attribution policy.
     fn attribute_quic(
         &mut self,
         packet: &Packet<'_>,
@@ -215,7 +207,6 @@ impl Attributor {
         if start == 0 {
             entry.data.clear();
         } else if start != entry.data.len() {
-            // A gap or a retransmission of bytes already held; wait for the next Initial.
             return None;
         }
         if entry.data.len() + chunk.data.len() > MAX_PENDING_PAYLOAD {
@@ -276,10 +267,6 @@ impl Attributor {
         }
 
         if entry.payload.len() >= MAX_PENDING_PAYLOAD {
-            // Give up on this connection rather than dropping the entry.
-            // Dropping it let the next packet start a fresh 8 KB accumulation and repeat
-            // that for the life of a long upload, re-scanning the buffer every time; the
-            // marker costs nothing and the TTL or the cap still reclaims it.
             entry.gave_up = true;
             entry.payload = Vec::new();
         }
@@ -491,9 +478,6 @@ pub(crate) fn match_http_method(payload: &[u8]) -> Option<&'static str> {
 pub fn parse_http_host(payload: &[u8]) -> Option<String> {
     match_http_method(payload)?;
 
-    // Decode only the header block.
-    // A POST/PUT/PATCH body shares the first segment often enough, and one non-UTF-8 byte in
-    // it used to discard the whole request, losing the Host for the rest of the connection.
     let headers = std::str::from_utf8(http_header_block(payload)).ok()?;
     for line in headers.lines() {
         let Some((name, value)) = line.split_once(':') else {
@@ -510,8 +494,6 @@ pub fn parse_http_host(payload: &[u8]) -> Option<String> {
     None
 }
 
-/// The bytes up to the blank line that ends an HTTP request head, or all of them when the
-/// head is still incomplete.
 #[must_use]
 pub fn http_header_block(payload: &[u8]) -> &[u8] {
     payload
@@ -531,11 +513,6 @@ pub fn parse_tls_sni(payload: &[u8]) -> Option<String> {
     parse_client_hello_message(payload.get(5..5usize.checked_add(record_len)?)?)
 }
 
-/// Read the SNI from a TLS `ClientHello` handshake message, as carried in a TLS record or a QUIC
-/// CRYPTO frame.
-///
-/// QUIC drops the TLS record layer, so its stream starts with the handshake message itself
-/// (RFC 9001 section 4.1.1).
 fn parse_client_hello_message(crypto: &[u8]) -> Option<String> {
     if crypto.first() != Some(&1) {
         return None;
@@ -547,7 +524,6 @@ fn parse_client_hello_message(crypto: &[u8]) -> Option<String> {
     parse_client_hello_body(crypto.get(4..4usize.checked_add(body_len)?)?)
 }
 
-/// Parse a `ClientHello` body, positioned after the handshake type and length.
 fn parse_client_hello_body(body: &[u8]) -> Option<String> {
     let mut offset: usize = 2;
     offset = offset.checked_add(32)?;
@@ -817,7 +793,6 @@ mod tests {
         assert_eq!(attributor.pending_payloads.len(), 3_000);
         assert_eq!(attributor.pending_payload_cap_hits, 0);
 
-        // Engage the log throttle so the eviction counter stays observable in this test.
         attributor.last_pending_cap_log = Some(base);
         let trigger_now = base + PRUNE_INTERVAL + Duration::from_millis(1);
         let trigger = Packet {
@@ -881,7 +856,6 @@ mod tests {
         let packet = tcp_packet(&chunk, TrafficDirection::Upload);
         let key = packet.connection_key().unwrap();
 
-        // Four chunks fill the 8 KB cap without ever yielding a host.
         for _ in 0..4 {
             assert!(
                 attributor
@@ -899,7 +873,6 @@ mod tests {
             "the buffer is released on give-up"
         );
 
-        // Further packets must not start a fresh accumulation.
         for _ in 0..4 {
             assert!(
                 attributor

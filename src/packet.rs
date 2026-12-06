@@ -127,9 +127,6 @@ fn parse_ipv4(packet: &[u8], direction: PacketDirection) -> Option<Packet<'_>> {
         return None;
     }
 
-    // Only the first fragment carries a transport header.
-    // In a later fragment those bytes are payload, so parsing them yields invented ports and
-    // an endpoint named after them; count the bytes but claim no ports.
     let is_first_fragment = u16::from_be_bytes([packet[6], packet[7]]).trailing_zeros() >= 13;
     let protocol = match packet[9] {
         6 if is_first_fragment => IpProtocol::Tcp,
@@ -183,12 +180,6 @@ fn parse_ipv6(packet: &[u8], direction: PacketDirection) -> Option<Packet<'_>> {
     )
 }
 
-// Walk the IPv6 extension header chain to the transport header.
-// Without this, any packet carrying hop-by-hop, routing, destination or fragment options
-// classifies as `IpProtocol::Other(ext)` and loses its ports and payload.
-// Returns the final next-header value and the offset just past the chain; a truncated or
-// over-long chain stops the walk and reports the extension type it stopped on, which keeps
-// the bytes counted while claiming no ports.
 fn walk_ipv6_extensions(packet: &[u8]) -> (u8, usize) {
     const HOP_BY_HOP: u8 = 0;
     const ROUTING: u8 = 43;
@@ -203,8 +194,6 @@ fn walk_ipv6_extensions(packet: &[u8]) -> (u8, usize) {
 
     for _ in 0..MAX_EXTENSION_HEADERS {
         let length = match next_header {
-            // A non-first fragment holds payload, not a transport header, so stop here and
-            // let it count as `Other` rather than inventing ports out of the payload.
             FRAGMENT => {
                 let Some(fragment_offset) = packet.get(offset + 2..offset + 4) else {
                     return (next_header, offset);
@@ -397,7 +386,7 @@ mod tests {
     #[test]
     fn later_ipv4_fragments_claim_no_ports() {
         let mut frame = ipv4_tcp_frame(b"payload-bytes-not-a-tcp-header-------");
-        // Fragment offset 1 (8 bytes in): these bytes are body, not a transport header.
+
         frame[14 + 6..14 + 8].copy_from_slice(&0x0001u16.to_be_bytes());
 
         let packet = Packet::parse(&frame, PacketDirection::Outgoing, LinkLayer::Ethernet).unwrap();
@@ -405,14 +394,14 @@ mod tests {
         assert_eq!(packet.protocol, IpProtocol::Other(6));
         assert_eq!(packet.source_port, None);
         assert_eq!(packet.destination_port, None);
-        // The bytes still count against the remote address.
+
         assert_eq!(packet.byte_len, 20 + 20 + 37);
     }
 
     #[test]
     fn first_ipv4_fragment_still_parses_its_transport_header() {
         let mut frame = ipv4_tcp_frame(b"body");
-        // More-fragments flag set, offset 0.
+
         frame[14 + 6..14 + 8].copy_from_slice(&0x2000u16.to_be_bytes());
 
         let packet = Packet::parse(&frame, PacketDirection::Outgoing, LinkLayer::Ethernet).unwrap();
@@ -423,7 +412,6 @@ mod tests {
 
     #[test]
     fn ipv6_extension_headers_are_walked_to_the_transport_header() {
-        // Hop-by-hop (8 bytes) then destination options (16 bytes) then TCP.
         let payload = b"hello";
         let ext_len = 8 + 16;
         let mut packet = vec![0; 40 + ext_len + 20 + payload.len()];
@@ -433,12 +421,12 @@ mod tests {
                 .unwrap()
                 .to_be_bytes(),
         );
-        packet[6] = 0; // hop-by-hop
+        packet[6] = 0;
         packet[7] = 64;
-        packet[40] = 60; // next: destination options
-        packet[41] = 0; // 8 bytes total
-        packet[48] = 6; // next: TCP
-        packet[49] = 1; // 16 bytes total
+        packet[40] = 60;
+        packet[41] = 0;
+        packet[48] = 6;
+        packet[49] = 1;
         let tcp = &mut packet[40 + ext_len..];
         tcp[0..2].copy_from_slice(&40000u16.to_be_bytes());
         tcp[2..4].copy_from_slice(&443u16.to_be_bytes());
@@ -458,10 +446,10 @@ mod tests {
         let mut packet = vec![0; 40 + 8 + 20];
         packet[0] = 0x60;
         packet[4..6].copy_from_slice(&(8u16 + 20).to_be_bytes());
-        packet[6] = 44; // fragment header
+        packet[6] = 44;
         packet[7] = 64;
-        packet[40] = 6; // next: TCP
-        // Fragment offset 8 (64 bytes in) => not the first fragment.
+        packet[40] = 6;
+
         packet[42..44].copy_from_slice(&0x0040u16.to_be_bytes());
 
         let parsed = Packet::parse(&packet, PacketDirection::Outgoing, LinkLayer::RawIp).unwrap();

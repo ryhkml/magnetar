@@ -92,9 +92,6 @@ impl IpcServer {
         for _ in 0..MAX_CLIENTS_PER_TICK {
             match self.listener.accept() {
                 Ok((mut stream, _)) => {
-                    // A misbehaving or accidental client (empty request, stalled read,
-                    // disconnect before the response is written) must not take down the
-                    // daemon. Isolate per-connection errors: log and move to the next accept.
                     if let Err(err) = serve_connection(&mut stream, &mut handle_request) {
                         eprintln!("warn: dropping IPC connection: {err}");
                     }
@@ -242,10 +239,6 @@ fn read_request(stream: &mut UnixStream) -> io::Result<IpcRequest> {
 }
 
 fn write_response(stream: &mut UnixStream, response: &IpcServerResponse) -> io::Result<()> {
-    // `serde_json::to_writer` issues one `write` call per JSON token and a `UnixStream` has
-    // no buffer of its own, so an unbuffered snapshot costs ~224k syscalls (~270 ms for a
-    // 640 KB snapshot). The daemon is single-threaded, so that is time the capture socket is
-    // not being drained; buffering cuts it to ~80 syscalls and ~2 ms.
     let mut writer = BufWriter::new(stream);
     match response {
         IpcServerResponse::Snapshot(snapshot) => {

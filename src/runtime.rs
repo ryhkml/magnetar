@@ -72,9 +72,7 @@ impl CaptureRuntime {
                         self.run_maintenance()?;
                     }
                 }
-                // Lock contention (e.g. a concurrent `watchlist --db`) is transient: the
-                // flush rolls back without touching flushed markers, so unflushed deltas
-                // survive and the next tick retries. Don't take the daemon down for it.
+
                 Err(err) if is_transient_sqlite_error(&err) => {
                     eprintln!("warn: traffic flush deferred (database busy): {err}");
                 }

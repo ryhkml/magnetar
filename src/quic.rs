@@ -1,12 +1,3 @@
-//! QUIC Initial packet parsing for domain attribution.
-//!
-//! A client's TLS `ClientHello` travels inside QUIC Initial packets, protected with keys
-//! derived from the destination connection ID, so a passive observer can read the `ClientHello`
-//! without any session keys (RFC 9001 section 5.2).
-//! This is the only place in QUIC where a hostname is visible; 1-RTT packets stay opaque.
-//! Version 1 (RFC 9001) and version 2 (RFC 9369) are supported, since both derive their
-//! Initial keys from the wire fields alone.
-
 use aes_gcm::aead::{Aead, Nonce, Payload};
 use aes_gcm::aes::Aes128;
 use aes_gcm::aes::cipher::{Block, BlockCipherEncrypt};
@@ -17,7 +8,6 @@ use sha2::Sha256;
 const VERSION_1: u32 = 0x0000_0001;
 const VERSION_2: u32 = 0x6b33_43cf;
 
-// RFC 9001 section 5.2 and RFC 9369 section 3.3.1.
 const SALT_V1: [u8; 20] = [
     0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad,
     0xcc, 0xbb, 0x7f, 0x0a,
@@ -36,19 +26,11 @@ const IV_LEN: usize = 12;
 const HP_KEY_LEN: usize = 16;
 const SAMPLE_LEN: usize = 16;
 
-/// The first CRYPTO frame carried by a client Initial packet.
-///
-/// `offset` is the position of `data` in the connection's TLS handshake stream, which lets
-/// the caller reassemble a `ClientHello` that spans more than one Initial packet.
 pub struct CryptoChunk {
     pub offset: u64,
     pub data: Vec<u8>,
 }
 
-/// Decrypt a client Initial packet and return its first CRYPTO frame.
-///
-/// Returns `None` for anything that is not a well-formed Initial packet of a supported
-/// version, so callers can keep treating the datagram as an unattributable UDP flow.
 #[must_use]
 pub fn parse_initial_crypto(packet: &[u8]) -> Option<CryptoChunk> {
     let first = *packet.first()?;
@@ -85,8 +67,6 @@ pub fn parse_initial_crypto(packet: &[u8]) -> Option<CryptoChunk> {
         return None;
     }
 
-    // The header-protection sample starts four bytes into the packet number field
-    // (RFC 9001 section 5.4.2).
     let sample_start = pn_offset.checked_add(4)?;
     let sample = packet.get(sample_start..sample_start.checked_add(SAMPLE_LEN)?)?;
     let hkdf = client_initial_hkdf(salt, dcid)?;
@@ -148,8 +128,7 @@ fn first_crypto_chunk(plaintext: &[u8]) -> Option<CryptoChunk> {
                     data: data.to_vec(),
                 });
             }
-            // Any other frame type has a variable-length body this parser does not model,
-            // so stop rather than guess where the next frame starts.
+
             _ => return None,
         }
     }
@@ -157,7 +136,6 @@ fn first_crypto_chunk(plaintext: &[u8]) -> Option<CryptoChunk> {
     None
 }
 
-/// Read a QUIC variable-length integer (RFC 9000 section 16).
 fn read_varint(buffer: &[u8], offset: usize) -> Option<(u64, usize)> {
     let first = *buffer.get(offset)?;
     let length = 1usize << (first >> 6);
@@ -168,7 +146,6 @@ fn read_varint(buffer: &[u8], offset: usize) -> Option<(u64, usize)> {
     Some((value, length))
 }
 
-/// Derive a client Initial secret with HKDF-Expand-Label (RFC 8446 section 7.1).
 fn client_initial_hkdf(salt: &[u8], dcid: &[u8]) -> Option<Hkdf<Sha256>> {
     let hkdf = Hkdf::<Sha256>::new(Some(salt), dcid);
     let secret: [u8; 32] = expand_label(&hkdf, "client in")?;
@@ -191,7 +168,6 @@ fn hkdf_label(length: usize, label: &str) -> Option<Vec<u8>> {
     Some(info)
 }
 
-/// Header protection mask: one AES block over the sample, first five bytes used.
 fn block_mask(key: &[u8], sample: &[u8]) -> Option<[u8; SAMPLE_LEN]> {
     let cipher = Aes128::new_from_slice(key).ok()?;
     let mut block = Block::<Aes128>::default();
@@ -241,7 +217,7 @@ pub(crate) fn protect_client_initial(
     header.extend_from_slice(dcid);
     header.push(0);
     write_varint(&mut header, 0);
-    // The payload length counts the packet number and the ciphertext.
+
     write_varint(
         &mut header,
         u64::try_from(pn_len + payload.len() + 16).unwrap(),
@@ -260,8 +236,6 @@ pub(crate) fn protect_client_initial(
         )
         .unwrap();
 
-    // The sample is the 16 bytes of ciphertext at the sample offset, which with a 4-byte
-    // packet number field starts at the first ciphertext byte.
     let mask = block_mask(&hp, &ciphertext[..SAMPLE_LEN]).unwrap();
     header[0] ^= mask[0] & 0x0f;
     let pn_start = header.len() - pn_len;
@@ -289,7 +263,6 @@ fn write_varint(buffer: &mut Vec<u8>, value: u64) {
 mod tests {
     use super::*;
 
-    // RFC 9001 appendix A.1 for DCID 0x8394c8f03e515708.
     const RFC_DCID: [u8; 8] = [0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08];
     const RFC_CLIENT_KEY: [u8; 16] = [
         0x1f, 0x36, 0x96, 0x13, 0xdd, 0x76, 0xd5, 0x46, 0x77, 0x30, 0xef, 0xcb, 0xe3, 0xb1, 0xa2,
@@ -341,7 +314,7 @@ mod tests {
         let chunk = parse_initial_crypto(&rfc9001_client_initial()).unwrap();
 
         assert_eq!(chunk.offset, 0);
-        // The CRYPTO frame carries the handshake message without the TLS record layer.
+
         assert_eq!(chunk.data[0], 1, "ClientHello handshake type");
         assert_eq!(&chunk.data[1..4], &[0x00, 0x00, 0xed]);
         assert!(
@@ -397,7 +370,6 @@ mod tests {
         assert!(parse_initial_crypto(&truncated).is_none());
     }
 
-    /// RFC 9001 appendix A.2, the protected client Initial packet for `RFC_DCID`.
     fn rfc9001_client_initial() -> Vec<u8> {
         const HEX: &str = "\
             c000000001088394c8f03e5157080000449e7b9aec34d1b1c98dd7689fb8ec11\

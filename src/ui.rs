@@ -47,10 +47,6 @@ impl SearchInput {
     }
 }
 
-/// Interprets one key press while the search input is open.
-///
-/// Every printable character is text, so hotkeys like `q` or `w` do not fire until the
-/// input closes. Esc clears the query as well, which makes it the single "undo" gesture.
 fn search_key_action(input: &mut SearchInput, key: KeyEvent) -> Option<UiAction> {
     match key.code {
         KeyCode::Esc => {
@@ -615,7 +611,6 @@ impl Ui {
         }
     }
 
-    /// Opens the endpoint search input, closing any modal that would otherwise swallow keys.
     pub fn start_search(&mut self) {
         self.search.start();
         self.show_help = false;
@@ -649,14 +644,6 @@ impl Ui {
         self.preview_target = Some(target);
     }
 
-    /// The row the user is actually looking at, resolved by identity instead of by position.
-    ///
-    /// `selected_index` only means anything for the row set that was last drawn.
-    /// Rows are rebuilt and re-sorted on every redraw — the default sort is a live rate, and
-    /// a newly seen domain inserts a whole group — so indexing a freshly built list with it
-    /// can land on a different endpoint than the highlighted one.
-    /// Returning `None` when the row is gone is the safe outcome for an action that writes a
-    /// watchlist rule with no confirmation step: refuse rather than guess.
     #[must_use]
     pub fn selected_row<'a>(&self, rows: &'a [TrafficRow]) -> Option<&'a TrafficRow> {
         self.selected_target.as_ref()?.find(rows)
@@ -678,9 +665,6 @@ impl Ui {
     }
 }
 
-// `panic = "abort"` skips destructors, so `Ui::drop` never runs on panic. A panic hook
-// runs *before* the abort, so it is the only chance to take the terminal out of raw mode
-// and the alternate screen — otherwise the user is left with a broken, invisible prompt.
 fn install_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -851,10 +835,6 @@ fn is_last_child(rows: &[TrafficRow], index: usize) -> bool {
     rows.get(index + 1).is_none_or(|next| next.depth == 0)
 }
 
-/// Footer summary on one line: overall totals plus the TCP and UDP split.
-///
-/// Other transports stay in the overall totals but get no segment of their own, because they
-/// are rare and a third number would push the line past the width of a normal terminal.
 fn totals_summary(rows: &[TrafficRow]) -> String {
     let (total_downloaded, total_uploaded) = visible_totals(rows);
     let protocol_totals = protocol_totals(rows);
@@ -877,10 +857,6 @@ fn protocol_label(protocol: IpProtocol) -> &'static str {
     }
 }
 
-/// Download and upload totals per transport, indexed TCP and UDP.
-///
-/// Endpoint rows are summed rather than group rows, because a group summary folds every
-/// transport into one number and would make a per-protocol split impossible.
 fn protocol_totals(rows: &[TrafficRow]) -> [(u64, u64); 2] {
     let mut totals = [(0u64, 0u64); 2];
     for row in rows.iter().filter(|row| !row.is_group) {
@@ -1283,8 +1259,7 @@ mod tests {
             traffic_row("busy.example.com", false, 900, 0),
             traffic_row("quiet.example.com", false, 100, 0),
         ];
-        // The user highlights the second row, then rates change and the list is rebuilt in
-        // the opposite order before the keypress is handled.
+
         let target = PreviewTarget::from_row(&drawn[1]);
         let resorted = vec![drawn[1].clone(), drawn[0].clone()];
 
@@ -1294,7 +1269,7 @@ mod tests {
             Some("quiet.example.com"),
             "the highlighted endpoint must win over whatever now sits at that index"
         );
-        // A row that left the table refuses rather than resolving to a neighbour.
+
         assert!(target.find(&drawn[..1]).is_none());
     }
 
