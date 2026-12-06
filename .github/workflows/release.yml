@@ -26,6 +26,7 @@ jobs:
             exit 1
           fi
 
+          git fetch --force --no-tags origin "refs/tags/${tag}:refs/tags/${tag}"
           tag_type="$(git cat-file -t "refs/tags/${tag}")"
           tag_obj="$(git cat-file -p "refs/tags/${tag}")"
 
