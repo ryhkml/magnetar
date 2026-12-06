@@ -3,15 +3,19 @@ on:
   push:
     branches: ['**']
     paths:
-      - '**/*.rs'
+      - 'src/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'scripts/**'
+      - 'packaging/**'
       - '.github/workflows/ci.yml'
   pull_request:
     paths:
-      - '**/*.rs'
+      - 'src/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'scripts/**'
+      - 'packaging/**'
       - '.github/workflows/ci.yml'
 concurrency:
   group: ci-${{ github.ref }}
@@ -30,3 +34,7 @@ jobs:
       - run: cargo clippy --all-targets --locked -- -D warnings -W clippy::pedantic -W unreachable_pub
       - run: cargo test --locked
       - run: cargo build --release --locked
+      - name: Check shell scripts
+        run: |
+          bash -n scripts/install.sh scripts/lib/setup.sh scripts/uninstall.sh
+          sh -n packaging/debian/postinst packaging/debian/postrm packaging/debian/prerm packaging/rpm/post.sh packaging/rpm/postun.sh packaging/rpm/preun.sh

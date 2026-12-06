@@ -26,7 +26,10 @@ jobs:
             exit 1
           fi
 
-          if ! git cat-file -p "refs/tags/${tag}" | grep -qE '^-----BEGIN (PGP|SSH) SIGNATURE-----$'; then
+          tag_type="$(git cat-file -t "refs/tags/${tag}")"
+          tag_obj="$(git cat-file -p "refs/tags/${tag}")"
+
+          if [[ "$tag_type" != "tag" ]] || ! grep -qE '^-----BEGIN (PGP|SSH) SIGNATURE-----$' <<< "$tag_obj"; then
             echo "::error::tag '$tag' must be a signed annotated tag (git tag -s)"
             exit 1
           fi
@@ -113,8 +116,9 @@ jobs:
           set -euo pipefail
           deb=$(ls dist/*.deb)
           dpkg-deb --info "$deb"
+          deb_files="$(dpkg-deb --contents "$deb" | awk '{print $NF}')"
           for path in ./usr/bin/magnetar ./usr/libexec/magnetar/setup.sh ./lib/systemd/system/magnetar.service; do
-            dpkg-deb --contents "$deb" | awk '{print $NF}' | grep -qxF "$path" \
+            grep -qxF "$path" <<< "$deb_files" \
               || { echo "::error::$path missing from $deb"; exit 1; }
           done
           ctrl=$(mktemp -d)
@@ -131,12 +135,14 @@ jobs:
           sudo apt-get install -y -qq rpm
           rpm=$(ls dist/*.rpm)
           rpm -qpi "$rpm"
+          rpm_files="$(rpm -qpl "$rpm")"
           for path in /usr/bin/magnetar /usr/libexec/magnetar/setup.sh /usr/lib/systemd/system/magnetar.service; do
-            rpm -qpl "$rpm" | grep -qxF "$path" \
+            grep -qxF "$path" <<< "$rpm_files" \
               || { echo "::error::$path missing from $rpm"; exit 1; }
           done
+          rpm_scripts="$(rpm -qp --scripts "$rpm")"
           for s in postinstall preuninstall postuninstall; do
-            rpm -qp --scripts "$rpm" | grep -qi "^$s scriptlet" \
+            grep -qi "^$s scriptlet" <<< "$rpm_scripts" \
               || { echo "::error::$s scriptlet missing from $rpm"; exit 1; }
           done
       - uses: actions/upload-artifact@v4
