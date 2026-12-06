@@ -2,7 +2,7 @@ name: Release
 on:
   push:
     tags:
-      - 'v*'
+      - '[0-9]*.[0-9]*.[0-9]*'
 permissions:
   contents: write
 concurrency:
@@ -10,19 +10,58 @@ concurrency:
   cancel-in-progress: false
 jobs:
   verify:
-    name: Verify tag matches Cargo.toml
+    name: Verify release tag and changelog
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Compare versions
+        with:
+          fetch-depth: 0
+      - name: Validate tag format and signature
         run: |
-          tag="${GITHUB_REF_NAME#v}"
-          crate="$(awk -F'"' '/^version[[:space:]]*=/ {print $2; exit}' Cargo.toml)"
-          if [[ "$tag" != "$crate" ]]; then
-            echo "::error::git tag v$tag does not match Cargo.toml version $crate"
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+
+          if [[ ! "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::tag '$tag' must be plain SemVer without a 'v' prefix (e.g. 0.1.0)"
             exit 1
           fi
-          echo "OK: v$tag matches Cargo.toml ($crate)"
+
+          if ! git cat-file -p "refs/tags/${tag}" | grep -qE '^-----BEGIN (PGP|SSH) SIGNATURE-----$'; then
+            echo "::error::tag '$tag' must be a signed annotated tag (git tag -s)"
+            exit 1
+          fi
+
+          echo "OK: signed SemVer tag '$tag'"
+      - name: Compare tag with Cargo.toml
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          crate="$(awk -F'"' '/^version[[:space:]]*=/ {print $2; exit}' Cargo.toml)"
+
+          if [[ "$tag" != "$crate" ]]; then
+            echo "::error::git tag '$tag' does not match Cargo.toml version '$crate'"
+            exit 1
+          fi
+
+          echo "OK: tag '$tag' matches Cargo.toml ($crate)"
+      - name: Verify CHANGELOG.md entry
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+
+          notes="$(awk -v header="## [${tag}]" '
+            substr($0, 1, length(header)) == header && (length($0) == length(header) || substr($0, length(header) + 1, 1) == " ") { in_section = 1; next }
+            in_section && /^## \[/ { exit }
+            in_section && /^\[[^]]+\]:[[:space:]]/ { exit }
+            in_section { print }
+          ' CHANGELOG.md | sed -e '/./,$!d' -e :a -e '/^\n*$/{$d;N;ba' -e '}')"
+
+          if [[ -z "$notes" ]]; then
+            echo "::error::CHANGELOG.md is missing a non-empty '## [${tag}]' section"
+            exit 1
+          fi
+
+          echo "OK: found CHANGELOG.md section for $tag"
   build:
     name: Build ${{ matrix.target }}
     needs: verify
@@ -54,9 +93,10 @@ jobs:
         run: cross build --release --locked --target ${{ matrix.target }}
       - name: Stage tarball
         run: |
+          set -euo pipefail
           mkdir -p dist
           tar -C target/${{ matrix.target }}/release \
-            -czf dist/magnetar-${{ matrix.target }}.tar.gz magnetar
+            -czf "dist/magnetar-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz" magnetar
       - uses: taiki-e/install-action@v2
         if: matrix.packages
         with:
@@ -116,10 +156,48 @@ jobs:
           path: dist
           pattern: dist-*
           merge-multiple: true
-      - name: List assets
-        run: ls -la dist/
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          (cd dist && LC_ALL=C sha256sum -- * > SHA256SUMS)
+          ls -la dist/
+          cat dist/SHA256SUMS
+      - name: Build release notes from CHANGELOG.md
+        id: meta
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+
+          awk -v header="## [${tag}]" '
+            substr($0, 1, length(header)) == header && (length($0) == length(header) || substr($0, length(header) + 1, 1) == " ") { in_section = 1; next }
+            in_section && /^## \[/ { exit }
+            in_section && /^\[[^]]+\]:[[:space:]]/ { exit }
+            in_section { print }
+          ' CHANGELOG.md | sed -e '/./,$!d' -e :a -e '/^\n*$/{$d;N;ba' -e '}' > release-notes.md
+
+          {
+            echo ""
+            echo "### Verification"
+            echo ""
+            echo 'Verify downloaded artifacts with `SHA256SUMS`:'
+            echo ""
+            echo '```bash'
+            echo 'sha256sum --ignore-missing -c SHA256SUMS'
+            echo '```'
+            echo ""
+            echo "**Full Changelog**: https://github.com/${GITHUB_REPOSITORY}/blob/${tag}/CHANGELOG.md"
+          } >> release-notes.md
+
+          if [[ "$tag" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: softprops/action-gh-release@v2
         with:
+          name: "Magnetar ${{ github.ref_name }}"
+          body_path: release-notes.md
           files: dist/*
-          generate_release_notes: true
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+          generate_release_notes: false
           fail_on_unmatched_files: true
